@@ -38,6 +38,7 @@ PUBLIC_DIR = (RESOURCE_DIR / "public").resolve()
 DATA_DIR = Path(os.environ.get("STRAINBOX_DATA_DIR", str(APP_DIR / "data"))).resolve()
 DB_PATH = DATA_DIR / "strainbox.db"
 INSTANCE_ID = hashlib.sha256(str(DB_PATH).lower().encode("utf-8")).hexdigest()[:12]
+LAN_ENABLED = False
 MAX_BODY = 20 * 1024 * 1024
 SLOT_MIN, SLOT_MAX = 1, 81
 SEARCH_LIMIT = 100
@@ -747,7 +748,7 @@ class StrainBoxHandler(BaseHTTPRequestHandler):
     def handle_api(self, method: str, path: str, query: dict) -> None:
         # Health check
         if path == "/api/health" and method == "GET":
-            self.send_json(200, {"ok": True, "app": "strainbox", "instance": INSTANCE_ID, "time": utc_now()})
+            self.send_json(200, {"ok": True, "app": "strainbox", "instance": INSTANCE_ID, "lan": LAN_ENABLED, "time": utc_now()})
             return
 
         # /api/export
@@ -1043,12 +1044,38 @@ def _health_info(port: int) -> dict:
         return {}
 
 
-def _find_running_instance(preferred_port: int) -> str:
+def _lan_addresses() -> list[str]:
+    """获取本机可被同局域网设备访问的 IPv4 地址（默认路由网卡优先）。"""
+    ips: list[str] = []
+
+    def add(ip: str) -> None:
+        if ip and not ip.startswith(("127.", "169.254.", "0.")) and ip not in ips:
+            ips.append(ip)
+
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.settimeout(0.3)
+            # UDP connect 不会真的发包，只用于让系统选出默认路由网卡的 IP
+            probe.connect(("10.255.255.255", 1))
+            add(probe.getsockname()[0])
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            add(str(info[4][0]))
+    except OSError:
+        pass
+    return ips
+
+
+def _find_running_instance(preferred_port: int, require_lan: bool = False) -> str:
     """查找同一数据目录下已经在运行的实例，返回其访问地址。"""
     for offset in range(3):
         port = preferred_port + offset
         info = _health_info(port)
         if info.get("app") == "strainbox" and info.get("instance") == INSTANCE_ID:
+            if require_lan and not info.get("lan"):
+                continue
             return f"http://127.0.0.1:{port}/"
     return ""
 
@@ -1102,15 +1129,19 @@ def _open_browser_later(url: str) -> None:
 
 
 def main() -> None:
+    global LAN_ENABLED
     init_db()
     preferred_port = int(os.environ.get("PORT", "8000"))
-    # 打包版默认只监听本机 127.0.0.1，避免触发 Windows 防火墙弹窗；如需局域网访问可设 HOST=0.0.0.0
+    lan_mode = "--lan" in sys.argv[1:]
+    # 打包版默认只监听本机 127.0.0.1，避免触发 Windows 防火墙弹窗；
+    # 加 --lan 启动（或双击 手机访问-菌藏.bat）即监听 0.0.0.0，供同一 Wi-Fi 下的手机访问
     default_host = "127.0.0.1" if FROZEN else "0.0.0.0"
-    host = os.environ.get("HOST", default_host)
+    host = "0.0.0.0" if lan_mode else os.environ.get("HOST", default_host)
+    LAN_ENABLED = host in ("0.0.0.0", "", "::")
 
     if FROZEN:
         _set_console_title()
-        running_url = _find_running_instance(preferred_port)
+        running_url = _find_running_instance(preferred_port, require_lan=lan_mode)
         if running_url:
             _print_line(f"{APP_NAME} 已经在运行：{running_url}")
             _print_line("已为您打开浏览器页面；如未自动弹出，请手动访问上面的地址。")
@@ -1130,9 +1161,18 @@ def main() -> None:
     if FROZEN:
         _print_line("=" * 58)
         _print_line(f"  {APP_NAME} 已启动")
-        _print_line(f"  浏览器访问：{url}")
+        _print_line(f"  本机访问：{url}")
         if port != preferred_port:
             _print_line(f"  （端口 {preferred_port} 被占用，已自动改用 {port}）")
+        if LAN_ENABLED:
+            lan_ips = _lan_addresses()
+            if lan_ips:
+                _print_line(f"  手机访问（同一 Wi-Fi）：http://{lan_ips[0]}:{port}/")
+            else:
+                _print_line("  手机访问：未检测到局域网 IP，请确认电脑已连接 Wi-Fi")
+            _print_line("  首次开启时 Windows 防火墙请选择「允许访问」")
+        else:
+            _print_line("  手机访问：双击「手机访问-菌藏.bat」可开启局域网访问")
         _print_line(f"  数据文件：{DB_PATH}")
         _print_line("  使用期间请保持本窗口开启；关闭本窗口即退出程序。")
         _print_line("=" * 58)
@@ -1140,6 +1180,11 @@ def main() -> None:
             _open_browser_later(url)
     else:
         print(f"{APP_NAME} -> http://{host}:{port} (db: {DB_PATH})", flush=True)
+        if LAN_ENABLED:
+            lan_ips = _lan_addresses()
+            if lan_ips:
+                print(f"手机访问（同一 Wi-Fi）: http://{lan_ips[0]}:{port}/", flush=True)
+                print("首次开启时 Windows 防火墙请选择「允许访问」", flush=True)
 
     try:
         server.serve_forever()
