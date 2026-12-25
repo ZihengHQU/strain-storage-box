@@ -3,6 +3,7 @@
 本地离线的实验室菌株保藏记录工具：把 -80℃ 冰箱里的 9×9 菌株保种盒搬进浏览器，清楚记录每一株菌放在哪个盒子、哪一格，并支持全库清单检索、整理位置、连续登记与本地备份。
 
 - **单机离线**：只在本机运行，数据保存在本地 SQLite 文件，不需要账号、联网或云服务
+- **免安装 exe（Windows）**：单个 `菌藏.exe` 双击即用，目标电脑无需安装 Python 或任何依赖，数据保存在 exe 同级的 `data` 文件夹
 - **零第三方依赖**：Python 标准库（`http.server` + `sqlite3`）与原生 HTML / CSS / JS，无需 `pip install` 或 `npm install`
 - **一个进程搞定**：`app.py` 同时托管前端页面与 JSON API
 
@@ -29,15 +30,28 @@
 
 ## 快速开始
 
-环境要求：**Python 3**（只用标准库，无需安装任何依赖；已在 Python 3.13 + Chrome 上测试）。
+### 方式一：Windows 免安装版（推荐，无需安装 Python）
 
-### Windows：双击启动
+1. 下载 `菌藏.exe`（见本仓库 Releases 页面，或按下方「自行打包 exe」自己生成）
+2. 把 `菌藏.exe` 放进任意一个**有写入权限**的文件夹（例如桌面，或 D 盘新建一个「菌藏」文件夹）
+3. 双击 `菌藏.exe`：会弹出一个黑色窗口并自动打开浏览器页面（首次启动需解压几秒，稍等即可）
+4. 使用期间请保持黑色窗口开启；**关闭黑色窗口即退出程序**
+
+- 数据保存在 `菌藏.exe` 同级的 `data\strainbox.db`；备份或换电脑时，直接复制整个 `data` 文件夹即可
+- 默认只监听本机 `127.0.0.1:8000`，不会触发 Windows 防火墙弹窗；如果 8000 被其他程序占用，会自动顺延到 8001、8002…，实际访问地址显示在黑色窗口里
+- 重复双击不会重复启动，而是直接打开已经在运行的页面
+- 该 exe 未做代码签名，首次运行若出现 Windows SmartScreen 提示，点「更多信息」→「仍要运行」即可
+- 适用于 64 位 Windows 10 / 11；macOS / Linux 请使用方式三
+
+### 方式二：Windows 双击启动（需已安装 Python）
 
 双击目录里的 `启动菌藏.bat`，它会启动本地服务并自动打开浏览器页面 <http://127.0.0.1:8000/>。
 
 > 使用期间请保持弹出的命令行窗口开启；关闭该窗口（或按 `Ctrl + C`）即停止服务。
 
-### 命令行（Windows / macOS / Linux）
+### 方式三：命令行（Windows / macOS / Linux）
+
+环境要求：**Python 3**（只用标准库，无需安装任何依赖；已在 Python 3.13 + Chrome 上测试）。
 
 ```bash
 # Windows
@@ -53,13 +67,25 @@ python3 app.py
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `PORT` | `8000` | 监听端口；端口被占用时换一个即可，例如 `PORT=8010 python app.py` |
-| `HOST` | `0.0.0.0` | 监听地址；只允许本机访问可设为 `127.0.0.1` |
-| `STRAINBOX_DATA_DIR` | `./data` | 数据目录，首次运行会自动创建并生成 `strainbox.db` |
+| `PORT` | `8000` | 监听端口；端口被占用时换一个即可，例如 `PORT=8010 python app.py`（exe 版被占用会自动顺延） |
+| `HOST` | Python 版 `0.0.0.0`；exe 版 `127.0.0.1` | 监听地址；exe 版默认只允许本机访问，需要局域网访问时设为 `0.0.0.0` |
+| `STRAINBOX_DATA_DIR` | Python 版 `./data`；exe 版 `<exe 所在目录>/data` | 数据目录，首次运行会自动创建并生成 `strainbox.db` |
+| `STRAINBOX_NO_BROWSER` | 未设置 | exe 版设为 `1` 时不自动打开浏览器（便于脚本或无头测试） |
 
 ### 局域网访问（手机 / 平板）
 
-默认监听 `0.0.0.0`，同一 Wi-Fi 下的手机、平板可以访问 `http://<电脑的局域网 IP>:8000`（首次访问时 Windows 防火墙弹窗请选择允许「专用网络」）。工具没有登录鉴权，同一网络内知道地址的人都能访问，请只在可信网络中使用；不需要时可设置 `HOST=127.0.0.1` 只允许本机访问。
+Python 版默认监听 `0.0.0.0`；exe 版默认只监听本机，需要时设置环境变量 `HOST=0.0.0.0` 后再启动。同一 Wi-Fi 下的手机、平板即可访问 `http://<电脑的局域网 IP>:8000`（首次访问时 Windows 防火墙弹窗请选择允许「专用网络」）。工具没有登录鉴权，同一网络内知道地址的人都能访问，请只在可信网络中使用；不需要时可保持 `HOST=127.0.0.1` 只允许本机访问。
+
+### 自行打包 exe
+
+在 Windows 上（需已安装 Python 3）：
+
+```bash
+pip install pyinstaller pillow
+python build_exe.py
+```
+
+产物为 `dist/菌藏.exe`（单文件，约 9 MB，内含 Python 运行时与 `public` 前端资源）。图标取自 `public/favicon.ico`（与 `favicon.svg` 同款；若删除该文件，脚本会用 Pillow 重新绘制）。
 
 ## 数据与备份
 
@@ -72,14 +98,17 @@ python3 app.py
 
 ```
 .
-├── app.py               # 零依赖 HTTP 服务 + SQLite + JSON API
+├── app.py               # 零依赖 HTTP 服务 + SQLite + JSON API（含 exe 冻结模式适配）
+├── build_exe.py         # 一键打包 Windows 单文件 exe（PyInstaller）
 ├── public/              # 前端单页应用（原生 HTML / CSS / JS）
 │   ├── index.html
 │   ├── app.js
 │   ├── styles.css
-│   └── favicon.svg
-├── 启动菌藏.bat          # Windows 一键启动器
+│   ├── favicon.svg
+│   └── favicon.ico      # exe 图标（与 favicon.svg 同款）
+├── 启动菌藏.bat          # Windows 一键启动器（需 Python）
 ├── docs/screenshots/    # README 截图
+├── dist/                # 打包产物 菌藏.exe（构建生成，不纳入版本控制）
 └── data/                # 运行时自动生成 strainbox.db（不纳入版本控制）
 ```
 

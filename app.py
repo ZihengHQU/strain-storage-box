@@ -7,12 +7,16 @@ with STRAINBOX_DATA_DIR).
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import mimetypes
 import os
 import re
+import socket
 import sqlite3
 import sys
+import threading
+import time
 import traceback
 import uuid
 from contextlib import closing
@@ -22,10 +26,18 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 APP_NAME = "菌藏 · 菌株保种盒"
-ROOT = Path(__file__).resolve().parent
-PUBLIC_DIR = (ROOT / "public").resolve()
-DATA_DIR = Path(os.environ.get("STRAINBOX_DATA_DIR", str(ROOT / "data"))).resolve()
+FROZEN = bool(getattr(sys, "frozen", False))
+if FROZEN:
+    # PyInstaller 单文件模式：静态资源在临时解包目录 _MEIPASS，数据保存在 exe 同级的 data 文件夹
+    APP_DIR = Path(sys.executable).resolve().parent
+    RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", APP_DIR)).resolve()
+else:
+    APP_DIR = Path(__file__).resolve().parent
+    RESOURCE_DIR = APP_DIR
+PUBLIC_DIR = (RESOURCE_DIR / "public").resolve()
+DATA_DIR = Path(os.environ.get("STRAINBOX_DATA_DIR", str(APP_DIR / "data"))).resolve()
 DB_PATH = DATA_DIR / "strainbox.db"
+INSTANCE_ID = hashlib.sha256(str(DB_PATH).lower().encode("utf-8")).hexdigest()[:12]
 MAX_BODY = 20 * 1024 * 1024
 SLOT_MIN, SLOT_MAX = 1, 81
 SEARCH_LIMIT = 100
@@ -735,7 +747,7 @@ class StrainBoxHandler(BaseHTTPRequestHandler):
     def handle_api(self, method: str, path: str, query: dict) -> None:
         # Health check
         if path == "/api/health" and method == "GET":
-            self.send_json(200, {"ok": True, "app": "strainbox", "time": utc_now()})
+            self.send_json(200, {"ok": True, "app": "strainbox", "instance": INSTANCE_ID, "time": utc_now()})
             return
 
         # /api/export
@@ -991,12 +1003,144 @@ class StrainBoxServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
+def _print_line(text: str) -> None:
+    try:
+        print(text, flush=True)
+    except Exception:
+        pass
+
+
+def _auto_open_disabled() -> bool:
+    return os.environ.get("STRAINBOX_NO_BROWSER", "").strip() not in ("", "0", "false", "False")
+
+
+def _port_available(host: str, port: int) -> bool:
+    """在不启用 SO_REUSEADDR 的前提下探测端口是否空闲（Windows 下更可靠）。"""
+    probes = [host]
+    if host in ("0.0.0.0", "", "::"):
+        probes.append("127.0.0.1")
+    elif host == "127.0.0.1":
+        probes.append("0.0.0.0")
+    for probe_host in probes:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            probe.bind((probe_host, port))
+        except OSError:
+            return False
+        finally:
+            probe.close()
+    return True
+
+
+def _health_info(port: int) -> dict:
+    try:
+        from urllib.request import urlopen
+
+        with urlopen(f"http://127.0.0.1:{port}/api/health", timeout=0.4) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _find_running_instance(preferred_port: int) -> str:
+    """查找同一数据目录下已经在运行的实例，返回其访问地址。"""
+    for offset in range(3):
+        port = preferred_port + offset
+        info = _health_info(port)
+        if info.get("app") == "strainbox" and info.get("instance") == INSTANCE_ID:
+            return f"http://127.0.0.1:{port}/"
+    return ""
+
+
+def _create_server(host: str, preferred_port: int, allow_fallback: bool) -> tuple["StrainBoxServer", int]:
+    attempts = 21 if allow_fallback else 1
+    last_error: Exception | None = None
+    for offset in range(attempts):
+        port = preferred_port + offset
+        if not _port_available(host, port):
+            last_error = OSError(f"端口 {port} 已被占用")
+            continue
+        try:
+            return StrainBoxServer((host, port), StrainBoxHandler), port
+        except OSError as exc:
+            last_error = exc
+    raise SystemExit(f"无法启动 {APP_NAME}：{last_error}")
+
+
+def _set_console_title() -> None:
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        k32 = ctypes.windll.kernel32
+        k32.SetConsoleTitleW("菌藏 · 菌株保种盒（关闭此窗口即退出）")
+        # 统一控制台为 UTF-8，避免不同系统区域设置下中文提示乱码
+        k32.SetConsoleOutputCP(65001)
+        k32.SetConsoleCP(65001)
+    except Exception:
+        pass
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+def _open_browser_later(url: str) -> None:
+    def worker() -> None:
+        time.sleep(1.2)
+        try:
+            import webbrowser
+
+            webbrowser.open(url)
+        except Exception:
+            pass
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
 def main() -> None:
     init_db()
-    port = int(os.environ.get("PORT", "8000"))
-    host = os.environ.get("HOST", "0.0.0.0")
-    server = StrainBoxServer((host, port), StrainBoxHandler)
-    print(f"{APP_NAME} -> http://{host}:{port} (db: {DB_PATH})", flush=True)
+    preferred_port = int(os.environ.get("PORT", "8000"))
+    # 打包版默认只监听本机 127.0.0.1，避免触发 Windows 防火墙弹窗；如需局域网访问可设 HOST=0.0.0.0
+    default_host = "127.0.0.1" if FROZEN else "0.0.0.0"
+    host = os.environ.get("HOST", default_host)
+
+    if FROZEN:
+        _set_console_title()
+        running_url = _find_running_instance(preferred_port)
+        if running_url:
+            _print_line(f"{APP_NAME} 已经在运行：{running_url}")
+            _print_line("已为您打开浏览器页面；如未自动弹出，请手动访问上面的地址。")
+            if not _auto_open_disabled():
+                try:
+                    import webbrowser
+
+                    webbrowser.open(running_url)
+                except Exception:
+                    pass
+                time.sleep(1.0)
+            return
+
+    server, port = _create_server(host, preferred_port, allow_fallback=FROZEN)
+    url = f"http://127.0.0.1:{port}/"
+
+    if FROZEN:
+        _print_line("=" * 58)
+        _print_line(f"  {APP_NAME} 已启动")
+        _print_line(f"  浏览器访问：{url}")
+        if port != preferred_port:
+            _print_line(f"  （端口 {preferred_port} 被占用，已自动改用 {port}）")
+        _print_line(f"  数据文件：{DB_PATH}")
+        _print_line("  使用期间请保持本窗口开启；关闭本窗口即退出程序。")
+        _print_line("=" * 58)
+        if not _auto_open_disabled():
+            _open_browser_later(url)
+    else:
+        print(f"{APP_NAME} -> http://{host}:{port} (db: {DB_PATH})", flush=True)
+
     try:
         server.serve_forever()
     except KeyboardInterrupt:
