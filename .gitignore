@@ -6,6 +6,8 @@ dist/
 data/*.db
 data/*.db-wal
 data/*.db-shm
+data/ai-settings.json
+data/.ai-settings-*
 .workbuddy/
 .wbapp_*.genie
 .DS_Store

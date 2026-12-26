@@ -8,6 +8,7 @@ with STRAINBOX_DATA_DIR).
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import mimetypes
 import os
@@ -24,6 +25,9 @@ from datetime import date, datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
+
+import ai_provider
+import fuzzy_search
 
 APP_NAME = "菌藏 · 菌株保种盒"
 FROZEN = bool(getattr(sys, "frozen", False))
@@ -42,8 +46,9 @@ LAN_ENABLED = False
 MAX_BODY = 20 * 1024 * 1024
 SLOT_MIN, SLOT_MAX = 1, 81
 SEARCH_LIMIT = 100
-DEFAULT_LAYOUT = {"columns": 3, "upper": [4, 5], "lower": [5, 4]}
-LOCATION_FIELDS = ("layer", "rack", "row", "column", "depth")
+LEGACY_LAYOUT = {"columns": 3, "upper": [4, 5], "lower": [5, 4]}
+DEFAULT_FREEZER_ID = "freezer_1"
+LOCATION_FIELDS = ("freezerId", "layer", "rack", "row", "column", "depth")
 CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
@@ -88,6 +93,7 @@ def init_db() -> None:
         conn.execute("PRAGMA synchronous = NORMAL")
         conn.executescript(
             """
+            BEGIN IMMEDIATE;
             CREATE TABLE IF NOT EXISTS boxes (
                 id          TEXT PRIMARY KEY,
                 name        TEXT NOT NULL COLLATE NOCASE UNIQUE,
@@ -110,40 +116,73 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_slots_box ON slots(box_id);
             CREATE INDEX IF NOT EXISTS idx_slots_updated ON slots(updated_at DESC);
 
-            CREATE TABLE IF NOT EXISTS freezer_layout (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
+            CREATE TABLE IF NOT EXISTS freezers (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                revision INTEGER NOT NULL CHECK (revision > 0),
                 layout TEXT NOT NULL
             );
-
-            -- Existing boxes have no row here until explicitly placed.
-            CREATE TABLE IF NOT EXISTS box_locations (
-                box_id TEXT PRIMARY KEY REFERENCES boxes(id) ON DELETE CASCADE,
-                layer TEXT NOT NULL CHECK (layer IN ('upper', 'lower')),
-                rack INTEGER NOT NULL CHECK (rack BETWEEN 1 AND 2),
-                row INTEGER NOT NULL CHECK (row BETWEEN 1 AND 15),
-                column INTEGER NOT NULL CHECK (column BETWEEN 1 AND 8),
-                depth INTEGER NOT NULL CHECK (depth BETWEEN 1 AND 4),
-                UNIQUE (layer, rack, row, column, depth)
-            );
-
-            CREATE VIEW IF NOT EXISTS located_boxes AS
-                SELECT b.*, b.rowid AS box_order, l.layer, l.rack, l.row, l.column, l.depth
-                FROM boxes b LEFT JOIN box_locations l ON b.id = l.box_id;
             """
         )
-        conn.execute(
-            "INSERT OR IGNORE INTO freezer_layout (id, layout) VALUES (1, ?)",
-            (json.dumps(DEFAULT_LAYOUT),),
-        )
+        init_locations(conn)
         conn.commit()
+
+
+def init_locations(conn: sqlite3.Connection) -> None:
+    """Migrate the single-freezer schema and its coordinates in the same transaction."""
+    columns = {r["name"] for r in conn.execute("PRAGMA table_info(box_locations)")}
+    legacy = bool(columns) and "freezer_id" not in columns
+    if legacy:
+        conn.execute("DROP VIEW IF EXISTS located_boxes")
+        conn.execute("ALTER TABLE box_locations RENAME TO legacy_locations")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS box_locations (
+            box_id TEXT PRIMARY KEY REFERENCES boxes(id) ON DELETE CASCADE,
+            freezer_id TEXT NOT NULL REFERENCES freezers(id) ON DELETE RESTRICT,
+            layer INTEGER NOT NULL CHECK (layer BETWEEN 1 AND 8),
+            rack INTEGER NOT NULL CHECK (rack BETWEEN 1 AND 6),
+            row INTEGER NOT NULL CHECK (row BETWEEN 1 AND 20),
+            column INTEGER NOT NULL CHECK (column BETWEEN 1 AND 12),
+            depth INTEGER NOT NULL CHECK (depth BETWEEN 1 AND 10),
+            UNIQUE (freezer_id, layer, rack, row, column, depth)
+        )
+    """)
+    conn.execute("""
+        CREATE VIEW IF NOT EXISTS located_boxes AS
+            SELECT b.*, b.rowid AS box_order, l.freezer_id AS freezerId,
+                   l.layer, l.rack, l.row, l.column, l.depth
+            FROM boxes b LEFT JOIN box_locations l ON b.id = l.box_id
+    """)
+    if legacy:
+        config = conn.execute("SELECT layout FROM freezer_layout WHERE id = 1").fetchone()
+        old = json.loads(config["layout"]) if config else LEGACY_LAYOUT
+        freezer = legacy_freezer(old)
+        insert_freezer(conn, freezer)
+        for item in conn.execute("SELECT * FROM legacy_locations"):
+            loc = legacy_location(dict(item), old)
+            set_location(conn, item["box_id"], loc)
+        conn.execute("DROP TABLE legacy_locations")
+        conn.execute("DROP TABLE freezer_layout")
+    elif not conn.execute("SELECT 1 FROM freezers LIMIT 1").fetchone():
+        insert_freezer(conn, legacy_freezer(LEGACY_LAYOUT))
 
 
 def new_box_id() -> str:
     return "box_" + uuid.uuid4().hex[:12]
 
 
-def get_layout(conn: sqlite3.Connection) -> dict:
-    return json.loads(conn.execute("SELECT layout FROM freezer_layout WHERE id = 1").fetchone()[0])
+def get_freezers(conn: sqlite3.Connection) -> list[dict]:
+    return [
+        {"id": r["id"], "name": r["name"], "revision": r["revision"], "layout": json.loads(r["layout"])}
+        for r in conn.execute("SELECT * FROM freezers ORDER BY rowid")
+    ]
+
+
+def insert_freezer(conn: sqlite3.Connection, freezer: dict) -> None:
+    conn.execute(
+        "INSERT INTO freezers (id, name, revision, layout) VALUES (?, ?, ?, ?)",
+        (freezer["id"], freezer["name"], freezer["revision"], json.dumps(freezer["layout"])),
+    )
 
 
 def read_location(row: sqlite3.Row) -> dict | None:
@@ -152,8 +191,11 @@ def read_location(row: sqlite3.Row) -> dict | None:
     return {key: row[key] for key in LOCATION_FIELDS}
 
 
-def location_code(loc: dict) -> str:
-    layer = "U" if loc["layer"] == "upper" else "L"
+def location_code(loc: dict, freezer: dict) -> str:
+    if len(freezer["layout"]["layers"]) == 2:
+        layer = "U" if loc["layer"] == 1 else "L"
+    else:
+        layer = f"S{loc['layer']}-"
     column = chr(64 + loc["column"])
     return f"{layer}{loc['rack']}-{column}{loc['row']:02d}-{loc['depth']}"
 
@@ -231,7 +273,7 @@ def get_box_detail(conn: sqlite3.Connection, box_id: str) -> dict:
 
 
 def snapshot(conn: sqlite3.Connection) -> dict:
-    return {"boxes": get_box_summaries(conn), "stats": get_stats(conn), "layout": get_layout(conn)}
+    return {"boxes": get_box_summaries(conn), "stats": get_stats(conn), "freezers": get_freezers(conn)}
 
 
 # ---------------------------------------------------------------------------
@@ -260,31 +302,103 @@ def validate_box_note(value) -> str:
     return clean_text(value, "备注", 160)
 
 
-def validate_layout(value) -> dict:
+def legacy_freezer(value) -> dict:
+    """Convert v2 layouts, omitting racks disabled with a zero row count."""
     if not isinstance(value, dict) or type(value.get("columns")) is not int or not 1 <= value["columns"] <= 8:
         raise ApiError(400, "冰箱列数应为 1–8 之间的整数", "invalid_layout")
-    layout = {"columns": value["columns"]}
+    layers = []
     for layer, title in (("upper", "上层"), ("lower", "下层")):
         rows = value.get(layer)
         if (not isinstance(rows, list) or len(rows) != 2
                 or any(type(n) is not int or not 0 <= n <= 15 for n in rows) or not sum(rows)):
             raise ApiError(400, f"{title}每架应为 0–15 排，合计至少 1 排", "invalid_layout")
-        layout[layer] = rows
-    return layout
+        racks = [
+            {"name": name, "rows": count, "columns": value["columns"], "depth": 4}
+            for name, count in zip(("上架", "下架"), rows) if count > 0
+        ]
+        layers.append({"name": title, "racks": racks})
+    return {"id": DEFAULT_FREEZER_ID, "name": "1 号冰箱", "revision": 1, "layout": {"layers": layers}}
 
 
-def fits_layout(loc: dict, layout: dict) -> bool:
-    return loc["column"] <= layout["columns"] and loc["row"] <= layout[loc["layer"]][loc["rack"] - 1]
-
-
-def validate_location(value, layout: dict) -> dict | None:
+def legacy_location(value, old: dict) -> dict | None:
     if value is None:
         return None
     if (not isinstance(value, dict) or value.get("layer") not in ("upper", "lower")
-            or any(type(value.get(k)) is not int or value[k] < 1 for k in LOCATION_FIELDS[1:])
-            or value["rack"] > 2 or value["depth"] > 4):
-        raise ApiError(400, "请选择层、架、排、列和从外到里的第 1–4 个盒位", "invalid_location")
-    if not fits_layout(value, layout):
+            or any(type(value.get(k)) is not int or value[k] < 1 for k in LOCATION_FIELDS[2:])
+            or value["rack"] > 2 or value["depth"] > 4 or value["column"] > old["columns"]
+            or value["row"] > old[value["layer"]][value["rack"] - 1]):
+        raise ApiError(400, "旧版盒位超出冰箱布局", "invalid_location")
+    return {
+        "freezerId": DEFAULT_FREEZER_ID,
+        "layer": 1 if value["layer"] == "upper" else 2,
+        "rack": value["rack"] if old[value["layer"]][0] else 1,
+        "row": value["row"], "column": value["column"], "depth": value["depth"],
+    }
+
+
+def freezer_label(value, label: str, max_len: int = 12) -> str:
+    text = clean_text(value, label, max_len, required=True)
+    if re.search(r"[\x00-\x1f\x7f\ud800-\udfff]", text):
+        raise ApiError(400, f"{label}含有无法显示的字符")
+    return re.sub(r"\s+", " ", text)
+
+
+def validate_layout(value) -> dict:
+    layers = value.get("layers") if isinstance(value, dict) else None
+    if not isinstance(layers, list) or not 1 <= len(layers) <= 8:
+        raise ApiError(400, "每台冰箱应设置 1–8 层", "invalid_layout")
+    result = []
+    for layer in layers:
+        racks = layer.get("racks") if isinstance(layer, dict) else None
+        if not isinstance(racks, list) or not 1 <= len(racks) <= 6:
+            raise ApiError(400, "每层应设置 1–6 个架子", "invalid_layout")
+        layer_name = freezer_label(layer.get("name"), "层名")
+        if any(item["name"].casefold() == layer_name.casefold() for item in result):
+            raise ApiError(400, f"层名「{layer_name}」重复", "invalid_layout")
+        shelves = []
+        for rack in racks:
+            if not isinstance(rack, dict):
+                raise ApiError(400, "架子信息格式不正确", "invalid_layout")
+            name = freezer_label(rack.get("name"), "架名")
+            if any(item["name"].casefold() == name.casefold() for item in shelves):
+                raise ApiError(400, f"「{layer_name}」内的架名「{name}」重复", "invalid_layout")
+            shelf = {"name": name}
+            for field, label, limit in (("rows", "排数", 20), ("columns", "列数", 12), ("depth", "每抽屉盒位数", 10)):
+                n = rack.get(field)
+                if type(n) is not int or not 1 <= n <= limit:
+                    raise ApiError(400, f"「{layer_name} · {name}」{label}应为 1–{limit} 的整数", "invalid_layout")
+                shelf[field] = n
+            shelves.append(shelf)
+        result.append({"name": layer_name, "racks": shelves})
+    return {"layers": result}
+
+
+def validate_revision(value) -> int:
+    if type(value) is not int or not 1 <= value <= 9007199254740991:
+        raise ApiError(400, "请提供正确的冰箱版本号", "invalid_revision")
+    return value
+
+
+def fits_layout(loc: dict, layout: dict) -> bool:
+    layers = layout["layers"]
+    if loc["layer"] > len(layers):
+        return False
+    racks = layers[loc["layer"] - 1]["racks"]
+    if loc["rack"] > len(racks):
+        return False
+    rack = racks[loc["rack"] - 1]
+    return loc["column"] <= rack["columns"] and loc["row"] <= rack["rows"] and loc["depth"] <= rack["depth"]
+
+
+def validate_location(value, freezers: dict) -> dict | None:
+    if value is None:
+        return None
+    if (not isinstance(value, dict) or not isinstance(value.get("freezerId"), str)
+            or any(type(value.get(k)) is not int or value[k] < 1 for k in LOCATION_FIELDS[1:])):
+        raise ApiError(400, "请选择冰箱、层、架、排、列和从外到里的盒位", "invalid_location")
+    if value["freezerId"] not in freezers:
+        raise ApiError(400, "找不到所选冰箱，请重新选择", "invalid_location")
+    if not fits_layout(value, freezers[value["freezerId"]]["layout"]):
         raise ApiError(400, "这个位置超出了冰箱布局，请重新选择", "invalid_location")
     return {k: value[k] for k in LOCATION_FIELDS}
 
@@ -296,27 +410,76 @@ def set_location(conn: sqlite3.Connection, box_id: str, loc: dict | None) -> Non
     try:
         conn.execute(
             """
-            INSERT INTO box_locations (box_id, layer, rack, row, column, depth)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(box_id) DO UPDATE SET layer = excluded.layer, rack = excluded.rack,
+            INSERT INTO box_locations (box_id, freezer_id, layer, rack, row, column, depth)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(box_id) DO UPDATE SET freezer_id = excluded.freezer_id,
+                layer = excluded.layer, rack = excluded.rack,
                 row = excluded.row, column = excluded.column, depth = excluded.depth
             """,
             (box_id, *(loc[k] for k in LOCATION_FIELDS)),
         )
     except sqlite3.IntegrityError as exc:
-        raise ApiError(409, f"盒位 {location_code(loc)} 已被占用，请选择其他位置", "location_occupied") from exc
+        raise ApiError(409, "该盒位已被占用，请选择其他位置", "location_occupied") from exc
 
 
-def save_layout(conn: sqlite3.Connection, layout: dict) -> None:
-    for box in conn.execute("SELECT * FROM located_boxes WHERE layer IS NOT NULL"):
+def check_layout(conn: sqlite3.Connection, freezer: dict, layout: dict) -> None:
+    def check_order(before, after):
+        positions = {item["name"].casefold(): index for index, item in enumerate(before)}
+        for index, item in enumerate(after):
+            if positions.get(item["name"].casefold(), index) != index:
+                raise ApiError(400, "只能从末尾增减层或架，请保留已有顺序", "invalid_layout")
+
+    old_layers = freezer["layout"]["layers"]
+    check_order(old_layers, layout["layers"])
+    for old, new in zip(old_layers, layout["layers"]):
+        check_order(old["racks"], new["racks"])
+    for box in conn.execute("SELECT * FROM located_boxes WHERE freezerId = ?", (freezer["id"],)):
         loc = read_location(box)
         if not fits_layout(loc, layout):
             raise ApiError(
                 409,
-                f"「{box['name']}」仍在 {location_code(loc)}，请先将它移出该位置再缩小布局",
+                f"「{box['name']}」仍在 {location_code(loc, freezer)}，请先移出该盒再缩小布局",
                 "layout_occupied",
             )
-    conn.execute("UPDATE freezer_layout SET layout = ? WHERE id = 1", (json.dumps(layout),))
+
+
+def change_freezer(method: str, data: dict, freezer_id: str | None = None) -> dict:
+    with closing(connect()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        freezers = {f["id"]: f for f in get_freezers(conn)}
+        if method == "POST":
+            current = {}
+            revision = 1
+            freezer_id = "freezer_" + uuid.uuid4().hex[:12]
+        else:
+            if freezer_id not in freezers:
+                raise ApiError(404, "冰箱不存在或已被删除", "freezer_not_found")
+            current = freezers[freezer_id]
+            if current["revision"] != validate_revision(data.get("revision")):
+                raise ApiError(409, "冰箱设置已变更，请刷新后重试", "freezer_changed")
+            revision = current["revision"] + 1
+        if method == "DELETE":
+            if len(freezers) == 1:
+                raise ApiError(409, "请至少保留一台冰箱", "last_freezer")
+            if conn.execute("SELECT 1 FROM box_locations WHERE freezer_id = ? LIMIT 1", (freezer_id,)).fetchone():
+                raise ApiError(409, "冰箱中还有保种盒，请先移出所有盒子", "freezer_occupied")
+            conn.execute("DELETE FROM freezers WHERE id = ?", (freezer_id,))
+            return snapshot(conn)
+
+        name = freezer_label(data.get("name", current.get("name")), "冰箱名称", 40)
+        if any(f["id"] != freezer_id and f["name"].casefold() == name.casefold() for f in freezers.values()):
+            raise ApiError(409, "已存在同名冰箱，请换一个名称", "freezer_name_exists")
+        layout = validate_layout(data.get("layout", current.get("layout")))
+        freezer = {"id": freezer_id, "name": name, "revision": revision, "layout": layout}
+        if method == "POST":
+            insert_freezer(conn, freezer)
+        else:
+            check_layout(conn, current, layout)
+            conn.execute(
+                "UPDATE freezers SET name = ?, revision = ?, layout = ? WHERE id = ?",
+                (name, revision, json.dumps(layout), freezer_id),
+            )
+        return {**snapshot(conn), "freezer": freezer}
 
 
 def validate_slot_payload(data: dict) -> dict:
@@ -392,33 +555,49 @@ def serialize_search_row(r: sqlite3.Row) -> dict:
     }
 
 
-def location_text(loc: dict | None) -> str:
+def location_text(loc: dict | None, freezers: dict) -> str:
     if loc is None:
         return "未定位"
-    level = "上层" if loc["layer"] == "upper" else "下层"
-    shelf = "上架" if loc["rack"] == 1 else "下架"
-    side = {1: "最外侧 靠门", 4: "最内侧 最里侧 最里面 靠内壁"}.get(loc["depth"], "")
-    return (f"{location_code(loc)} {level} {shelf} 第{loc['row']}排 "
+    freezer = freezers[loc["freezerId"]]
+    layer = freezer["layout"]["layers"][loc["layer"] - 1]
+    rack = layer["racks"][loc["rack"] - 1]
+    side = "最外侧 靠门" if loc["depth"] == 1 else ""
+    if loc["depth"] == rack["depth"]:
+        side += " 最内侧 最里侧 最里面 靠内壁"
+    return (f"{location_code(loc, freezer)} {freezer['name']} {layer['name']} {rack['name']} 第{loc['row']}排 "
             f"{chr(64 + loc['column'])}列 外起第{loc['depth']}盒 {side}")
 
 
-def matching_boxes(conn: sqlite3.Connection, query: str, box_id: str | None) -> list[dict]:
+def matching_boxes(conn: sqlite3.Connection, query: str, box_id: str | None, freezers: dict) -> list[dict]:
     needle = query.casefold()
     terms = re.findall(r"[^\s·›/→（）()]+", needle)
+    # Keep a complete appliance name together (the "1" in "1 号冰箱" is not a rack number).
+    selected = {
+        fid for fid, f in freezers.items()
+        if needle == f["name"].casefold() or needle.startswith(f["name"].casefold() + " ")
+    }
+    codes = {t for t in terms if re.fullmatch(r"(?:[ul]|s\d+-)\d+-[a-l]\d{2}-\d+", t)}
     matches = []
     for box in get_box_summaries(conn):
         if box_id and box["id"] != box_id:
             continue
+        if needle in box["name"].casefold():
+            matches.append(box)
+            continue
+        loc = box["location"]
+        if selected and (not loc or loc["freezerId"] not in selected):
+            continue
+        if codes and (not loc or codes != {location_code(loc, freezers[loc["freezerId"]]).casefold()}):
+            continue
         # Leave bare numbers available for slot and name searches.
-        address = location_text(box["location"]).casefold().replace(" ", "")
-        if needle in box["name"].casefold() or (
-            terms and not needle.isdecimal() and all(term in address for term in terms)
-        ):
+        address = location_text(loc, freezers).casefold().replace(" ", "")
+        if terms and (selected or not needle.isdecimal()) and all(term in address for term in terms):
             matches.append(box)
     return matches
 
 
 def search_records(conn: sqlite3.Connection, query: str, box_id: str | None) -> dict:
+    freezers = get_freezers(conn)
     query = query.strip()
     where = []
     params: list = []
@@ -440,7 +619,7 @@ def search_records(conn: sqlite3.Connection, query: str, box_id: str | None) -> 
         )
         rows = conn.execute(
             f"""
-            SELECT s.box_id, b.name AS box_name, b.layer, b.rack, b.row, b.column, b.depth,
+            SELECT s.box_id, b.name AS box_name, b.freezerId, b.layer, b.rack, b.row, b.column, b.depth,
                    s.slot, s.strain_name, s.species,
                    s.storage_date, s.notes, s.updated_at
             FROM slots s JOIN located_boxes b ON b.id = s.box_id
@@ -452,6 +631,7 @@ def search_records(conn: sqlite3.Connection, query: str, box_id: str | None) -> 
         ).fetchall()
         return {
             "query": "",
+            "freezers": freezers,
             "boxId": box_id or "",
             "matchedBoxes": [],
             "total": total,
@@ -469,7 +649,7 @@ def search_records(conn: sqlite3.Connection, query: str, box_id: str | None) -> 
         "s.storage_date LIKE ? ESCAPE '\\'",
     ]
     search_params: list = [like, like, like, like]
-    matched_boxes = matching_boxes(conn, query, box_id)
+    matched_boxes = matching_boxes(conn, query, box_id, {f["id"]: f for f in freezers})
     if matched_boxes:
         matched_ids = {box["id"] for box in matched_boxes}
         conn.create_function("matches_box", 1, matched_ids.__contains__)
@@ -495,7 +675,7 @@ def search_records(conn: sqlite3.Connection, query: str, box_id: str | None) -> 
     )
     rows = conn.execute(
         f"""
-        SELECT s.box_id, b.name AS box_name, b.layer, b.rack, b.row, b.column, b.depth,
+        SELECT s.box_id, b.name AS box_name, b.freezerId, b.layer, b.rack, b.row, b.column, b.depth,
                s.slot, s.strain_name, s.species,
                s.storage_date, s.notes, s.updated_at
         FROM slots s JOIN located_boxes b ON b.id = s.box_id
@@ -514,6 +694,7 @@ def search_records(conn: sqlite3.Connection, query: str, box_id: str | None) -> 
     ).fetchall()
     return {
         "query": query,
+        "freezers": freezers,
         "boxId": box_id or "",
         "matchedBoxes": matched_boxes,
         "total": total,
@@ -525,7 +706,7 @@ def list_strains(conn: sqlite3.Connection) -> dict:
     """Return every stored strain across all boxes, in box + slot order."""
     rows = conn.execute(
         """
-        SELECT s.box_id, b.name AS box_name, b.layer, b.rack, b.row, b.column, b.depth,
+        SELECT s.box_id, b.name AS box_name, b.freezerId, b.layer, b.rack, b.row, b.column, b.depth,
                s.slot, s.strain_name, s.species,
                s.storage_date, s.notes, s.updated_at
         FROM slots s JOIN located_boxes b ON b.id = s.box_id
@@ -533,7 +714,7 @@ def list_strains(conn: sqlite3.Connection) -> dict:
         """
     ).fetchall()
     items = [serialize_search_row(r) for r in rows]
-    return {"total": len(items), "items": items}
+    return {"total": len(items), "items": items, "freezers": get_freezers(conn)}
 
 
 def export_payload(conn: sqlite3.Connection) -> dict:
@@ -554,16 +735,56 @@ def export_payload(conn: sqlite3.Connection) -> dict:
         )
     return {
         "app": "strainbox",
-        "version": 2,
+        "version": 3,
         "exportedAt": utc_now(),
-        "layout": get_layout(conn),
+        "freezers": get_freezers(conn),
         "boxes": boxes,
     }
 
 
-def normalize_import(raw, layout: dict) -> list[dict]:
-    if not isinstance(raw, dict):
-        raise ApiError(400, "备份文件格式不正确：缺少数据对象")
+def import_freezers(raw: dict, existing: list[dict]) -> tuple[dict, dict | None]:
+    version = raw.get("version", 3 if "freezers" in raw else 2 if "layout" in raw else 1)
+    if type(version) is not int or version not in (1, 2, 3):
+        raise ApiError(400, "无法识别备份版本，请使用对应版本的菌藏")
+    if version == 1:
+        if "freezers" in raw or "layout" in raw:
+            raise ApiError(400, "备份版本与冰箱设置不符")
+        return {f["id"]: f for f in existing}, None
+    legacy = None
+    if version == 2:
+        if "freezers" in raw:
+            raise ApiError(400, "备份版本与冰箱设置不符")
+        legacy = raw.get("layout")
+        items = [legacy_freezer(legacy)]
+    else:
+        items = raw.get("freezers")
+        if not isinstance(items, list) or not items:
+            raise ApiError(400, "备份文件中至少应有一台冰箱")
+
+    current = {f["id"]: f for f in existing}
+    freezers = {}
+    names = set()
+    for item in items:
+        key = item.get("id") if isinstance(item, dict) else None
+        if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", key) or key in freezers:
+            raise ApiError(400, "备份文件中的冰箱编号无效或重复")
+        name = freezer_label(item.get("name"), "冰箱名称", 40)
+        if name.casefold() in names:
+            raise ApiError(400, f"备份文件中存在重名冰箱「{name}」")
+        names.add(name.casefold())
+        layout = validate_layout(item.get("layout"))
+        revision = validate_revision(item.get("revision"))
+        previous = current.get(key)
+        if previous and (previous["name"] != name or previous["layout"] != layout):
+            # Invalidate editors opened against the configuration being replaced.
+            revision = max(revision, previous["revision"] + 1)
+        elif previous:
+            revision = max(revision, previous["revision"])
+        freezers[key] = {"id": key, "name": name, "revision": revision, "layout": layout}
+    return freezers, legacy
+
+
+def normalize_import(raw: dict, freezers: dict, legacy: dict | None) -> list[dict]:
     raw_boxes = raw.get("boxes")
     if not isinstance(raw_boxes, list):
         raise ApiError(400, "备份文件格式不正确：缺少 boxes 列表")
@@ -572,7 +793,7 @@ def normalize_import(raw, layout: dict) -> list[dict]:
     normalized: list[dict] = []
     seen_ids: set[str] = set()
     seen_names: set[str] = set()
-    seen_positions: set[str] = set()
+    seen_positions: set[tuple] = set()
 
     for index, raw_box in enumerate(raw_boxes, start=1):
         label = f"第 {index} 个保种盒"
@@ -581,7 +802,8 @@ def normalize_import(raw, layout: dict) -> list[dict]:
         try:
             name = validate_box_name(raw_box.get("name"))
             note = validate_box_note(raw_box.get("note", ""))
-            loc = validate_location(raw_box.get("location"), layout)
+            value = raw_box.get("location")
+            loc = legacy_location(value, legacy) if legacy else validate_location(value, freezers)
         except ApiError as exc:
             raise ApiError(400, f"备份文件{label}：{exc.message}")
         folded = name.casefold()
@@ -589,10 +811,12 @@ def normalize_import(raw, layout: dict) -> list[dict]:
             raise ApiError(400, f"备份文件中存在重名保种盒「{name}」")
         seen_names.add(folded)
         if loc:
-            code = location_code(loc)
-            if code in seen_positions:
-                raise ApiError(400, f"备份文件中有多个保种盒占用了 {code}", "location_occupied")
-            seen_positions.add(code)
+            key = tuple(loc[field] for field in LOCATION_FIELDS)
+            if key in seen_positions:
+                freezer = freezers[loc["freezerId"]]
+                code = location_code(loc, freezer)
+                raise ApiError(400, f"多个保种盒占用了「{freezer['name']}」的 {code}", "location_occupied")
+            seen_positions.add(key)
 
         raw_id = raw_box.get("id")
         box_id = str(raw_id) if isinstance(raw_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", raw_id) else ""
@@ -652,15 +876,18 @@ def normalize_import(raw, layout: dict) -> list[dict]:
 
 
 def import_payload(raw) -> dict:
+    if not isinstance(raw, dict):
+        raise ApiError(400, "备份文件格式不正确：缺少数据对象")
     now = utc_now()
     with closing(connect()) as conn:
         try:
             conn.execute("BEGIN IMMEDIATE")
-            # Backups created before locations existed keep the appliance settings.
-            layout = validate_layout(raw["layout"]) if isinstance(raw, dict) and "layout" in raw else get_layout(conn)
-            boxes = normalize_import(raw, layout)
+            freezers, legacy = import_freezers(raw, get_freezers(conn))
+            boxes = normalize_import(raw, freezers, legacy)
             conn.execute("DELETE FROM boxes")
-            save_layout(conn, layout)
+            conn.execute("DELETE FROM freezers")
+            for freezer in freezers.values():
+                insert_freezer(conn, freezer)
             for box in boxes:
                 conn.execute(
                     "INSERT INTO boxes (id, name, note, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
@@ -791,12 +1018,84 @@ def transfer_slot(source_box_id: str, source_slot: int, data: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Assisted search. Only the user's query can reach a configured provider.
+# ---------------------------------------------------------------------------
+
+def public_ai_fields(config: dict, local: bool) -> dict:
+    result = {"provider": config["provider"], "model": config["model"], "canConfigure": local}
+    if local:
+        result.update(baseUrl=config["baseUrl"], hasKey=bool(config["hasKey"]))
+    return result
+
+
+def assisted_search(data: dict, local: bool) -> dict:
+    query = clean_text(data.get("q"), "检索内容", 500, required=True)
+    freezer_id = clean_text(data.get("freezerId"), "冰箱编号", 64)
+    use_model = data.get("useModel", False)
+    if type(use_model) is not bool or re.search(r"[\ud800-\udfff]", query):
+        raise ApiError(400, "检索参数不正确")
+    if use_model and not local:
+        raise ApiError(403, "仅本机可调用模型，请使用离线检索", "local_only")
+
+    # Take one coherent snapshot. Do not keep a read transaction open while
+    # ranking records or waiting for a model.
+    with closing(connect()) as conn:
+        conn.execute("BEGIN")
+        inventory = list_strains(conn)
+    freezers = {f["id"]: f for f in inventory["freezers"]}
+    if freezer_id and freezer_id not in freezers:
+        raise ApiError(404, "冰箱不存在或已被删除", "freezer_not_found")
+    records = []
+    for record in inventory["items"]:
+        loc = record["location"]
+        if freezer_id and (not loc or loc["freezerId"] != freezer_id):
+            continue
+        record["address"] = location_text(loc, freezers)
+        records.append(record)
+
+    mode = provider = "offline"
+    message = "已在本机完成离线检索。"
+    hints = None
+    terms = []
+    if use_model:
+        try:
+            # A different model on the same local endpoint may use a cloud service.
+            selected = (data.get("provider"), data.get("baseUrl"), data.get("model"))
+            parsed = ai_provider.parse_query(DATA_DIR, query, expected_service=selected)
+            provider = selected[0]
+            terms = list(dict.fromkeys(parsed.get("terms", []) + parsed.get("aliases", [])))
+            hints = parsed
+            mode = "model"
+            message = "模型已解析检索条件，记录在本机匹配。"
+        except ai_provider.ProviderError as exc:
+            mode = "fallback"
+            message = f"{exc}已改用本机离线检索。"
+        except Exception:
+            # An unexpected provider error may contain credentials or response text.
+            mode = "fallback"
+            message = "模型暂时不可用，已改用本机离线检索。"
+
+    results = fuzzy_search.rank_records(query, records, hints=hints, limit=30)
+    if mode == "model" and not results:
+        results = fuzzy_search.rank_records(query, records, limit=30)
+        if results:
+            mode = "fallback"
+            message = "模型给出的条件没有匹配记录，已按原描述在本机检索。"
+            terms = []
+    return {
+        "results": results, "freezers": inventory["freezers"], "mode": mode,
+        "message": message, "terms": terms, "provider": provider,
+    }
+
+
+# ---------------------------------------------------------------------------
 # HTTP layer
 # ---------------------------------------------------------------------------
 
 class StrainBoxHandler(BaseHTTPRequestHandler):
     server_version = "StrainBox/1.0"
     protocol_version = "HTTP/1.1"
+    ai_route = False
 
     # ---- response helpers -------------------------------------------------
 
@@ -807,8 +1106,9 @@ class StrainBoxHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        for key, value in CORS_HEADERS.items():
-            self.send_header(key, value)
+        if not self.ai_route:
+            for key, value in CORS_HEADERS.items():
+                self.send_header(key, value)
         if extra_headers:
             for key, value in extra_headers.items():
                 self.send_header(key, value)
@@ -877,8 +1177,11 @@ class StrainBoxHandler(BaseHTTPRequestHandler):
         if len(path) > 1 and path.endswith("/"):
             path = path.rstrip("/")
         query = parse_qs(parsed.query, keep_blank_values=True)
+        self.ai_route = path == "/api/ai" or path.startswith("/api/ai/")
         try:
-            if path.startswith("/api/"):
+            if self.ai_route:
+                self.handle_ai(method, path)
+            elif path.startswith("/api/"):
                 if method == "OPTIONS":
                     self.send_preflight()
                 else:
@@ -888,12 +1191,69 @@ class StrainBoxHandler(BaseHTTPRequestHandler):
             else:
                 self.send_error_json(405, "不支持的请求方式", "method_not_allowed")
         except ApiError as exc:
+            if self.ai_route:
+                self.close_connection = True
             self.send_error_json(exc.status, exc.message, exc.code)
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception:
-            traceback.print_exc()
+            if not self.ai_route:
+                traceback.print_exc()
             self.send_error_json(500, "保存服务暂时出了点问题，请稍后重试", "internal_error")
+
+    def check_ai_origin(self) -> bool:
+        """Allow only the serving address. Loopback privileges also need a local peer."""
+        address, port = self.connection.getsockname()[:2]
+        loopback = ipaddress.ip_address(address).is_loopback
+        names = {address if ":" not in address else f"[{address}]"}
+        if loopback:
+            names.add("localhost")
+        authorities = {f"{name}:{port}" for name in names}
+        if port == 80:
+            authorities.update(names)
+        host = self.headers.get("Host", "").lower()
+        origins = self.headers.get_all("Origin", [])
+        if (len(self.headers.get_all("Host", [])) != 1 or host not in authorities
+                or (origins and origins != ["http://" + host])
+                or self.headers.get("Sec-Fetch-Site", "none") not in ("none", "same-origin")):
+            raise ApiError(403, "仅可从本服务页面访问智能检索", "origin_denied")
+        return (loopback and ipaddress.ip_address(self.client_address[0]).is_loopback
+                and not any(k in self.headers for k in ("Forwarded", "X-Forwarded-For", "X-Real-IP")))
+
+    def handle_ai(self, method: str, path: str) -> None:
+        local = self.check_ai_origin()
+        if method == "OPTIONS":
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if path not in ("/api/ai/config", "/api/ai/test", "/api/ai/models", "/api/ai/search"):
+            raise ApiError(404, "接口不存在", "not_found")
+        if method not in (("GET", "PUT") if path == "/api/ai/config" else ("POST",)):
+            raise ApiError(405, "不支持的请求方式", "method_not_allowed")
+        if method != "GET":
+            if not local and path != "/api/ai/search":
+                raise ApiError(403, "仅本机可配置、列出和测试模型", "local_only")
+            if len(self.headers.get_all("Content-Type", [])) != 1 or self.headers.get_content_type() != "application/json":
+                raise ApiError(415, "请使用 JSON 提交请求", "json_required")
+            data = self.read_json()
+        try:
+            if path == "/api/ai/config":
+                config = (ai_provider.public_config(DATA_DIR) if method == "GET"
+                          else ai_provider.save_config(DATA_DIR, data))
+                result = public_ai_fields(config, local)
+            elif path == "/api/ai/test":
+                ai_provider.test_connection(DATA_DIR)
+                result = {"ok": True}
+            elif path == "/api/ai/models":
+                if set(data) != {"provider"} or urlparse(self.path).query:
+                    raise ApiError(400, "读取模型列表时只需提供模型服务名称。")
+                result = ai_provider.list_local_models(data["provider"])
+            else:
+                result = assisted_search(data, local)
+        except ai_provider.ProviderError as exc:
+            raise ApiError(400, str(exc), "provider_error") from None
+        self.send_json(200, result)
 
     def handle_api(self, method: str, path: str, query: dict) -> None:
         # Health check
@@ -936,17 +1296,35 @@ class StrainBoxHandler(BaseHTTPRequestHandler):
         # /api/strains
         if path == "/api/strains" and method == "GET":
             with closing(connect()) as conn:
+                conn.execute("BEGIN")
                 result = list_strains(conn)
+                result.update(boxes=get_box_summaries(conn), stats=get_stats(conn))
             self.send_json(200, result)
             return
 
-        if path == "/api/layout" and method == "PUT":
-            layout = validate_layout(self.read_json())
-            with closing(connect()) as conn, conn:
-                conn.execute("BEGIN IMMEDIATE")
-                save_layout(conn, layout)
-                result = snapshot(conn)
-            self.send_json(200, result)
+        if path == "/api/freezers":
+            if method == "POST":
+                self.send_json(201, change_freezer(method, self.read_json()))
+                return
+            if method == "GET":
+                with closing(connect()) as conn:
+                    freezers = get_freezers(conn)
+                self.send_json(200, {"freezers": freezers})
+                return
+            raise ApiError(405, "不支持的请求方式", "method_not_allowed")
+
+        match = re.fullmatch(r"/api/freezers/([^/]+)", path)
+        if match:
+            if method == "PATCH":
+                data = self.read_json()
+            elif method == "DELETE":
+                revision = query.get("revision", [""])[0]
+                if not re.fullmatch(r"[1-9][0-9]{0,15}", revision):
+                    raise ApiError(400, "请提供正确的冰箱版本号", "invalid_revision")
+                data = {"revision": int(revision)}
+            else:
+                raise ApiError(405, "不支持的请求方式", "method_not_allowed")
+            self.send_json(200, change_freezer(method, data, unquote(match.group(1))))
             return
 
         # /api/boxes
@@ -997,6 +1375,8 @@ class StrainBoxHandler(BaseHTTPRequestHandler):
                     result = {"box": get_box_detail(conn, box_id)}
                     if query.get("overview") == ["1"]:
                         result.update(snapshot(conn))
+                    else:
+                        result["freezers"] = get_freezers(conn)
                 self.send_json(200, result)
                 return
             if method == "PATCH":
@@ -1020,7 +1400,7 @@ class StrainBoxHandler(BaseHTTPRequestHandler):
         with closing(connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             ensure_unique_name(conn, name)
-            loc = validate_location(data.get("location"), get_layout(conn))
+            loc = validate_location(data.get("location"), {f["id"]: f for f in get_freezers(conn)})
             conn.execute(
                 "INSERT INTO boxes (id, name, note, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
                 (box_id, name, note, now, now),
@@ -1042,7 +1422,8 @@ class StrainBoxHandler(BaseHTTPRequestHandler):
             note = validate_box_note(data["note"]) if "note" in data else current["note"]
             ensure_unique_name(conn, name, exclude_id=box_id)
             if "location" in data:
-                set_location(conn, box_id, validate_location(data["location"], get_layout(conn)))
+                freezers = {f["id"]: f for f in get_freezers(conn)}
+                set_location(conn, box_id, validate_location(data["location"], freezers))
             conn.execute(
                 "UPDATE boxes SET name = ?, note = ?, updated_at = ? WHERE id = ?",
                 (name, note, utc_now(), box_id),

@@ -58,6 +58,7 @@ const els = {
   invExportBtn: $('invExportBtn'),
   invSearch: $('invSearch'),
   invBoxFilter: $('invBoxFilter'),
+  invFreezerFilter: $('invFreezerFilter'),
   invSort: $('invSort'),
   invTbody: $('invTbody'),
 
@@ -180,6 +181,7 @@ const state = {
     error: '',
     q: '',
     boxFilter: '',
+    freezerFilter: '',
     sort: 'default',
     seq: 0,
     boxOptionsKey: '',
@@ -473,7 +475,7 @@ function renderSidebar() {
   els.sideBoxCount.textContent = String(state.boxes.length);
 
   if (!state.boxes.length) {
-    els.boxList.innerHTML = '<div class="side-empty">还没有保种盒<br><span>点击上方按钮新建第一个</span></div>';
+    els.boxList.innerHTML = '<div class="side-empty">还没有保种盒<br><span>点击上方 ＋ 新建保种盒</span></div>';
   } else {
     els.boxList.innerHTML = state.boxes.map((box, idx) => {
       const pct = Math.round((box.occupied / SLOT_COUNT) * 100);
@@ -484,7 +486,7 @@ function renderSidebar() {
           <span class="box-index">${pad2(idx + 1)}</span>
           <span class="box-info">
             <span class="box-name">${escapeHtml(box.name)}</span>
-            <span class="box-sub"><span>${box.occupied} / ${SLOT_COUNT} 格</span><span class="box-pct" title="${Freezer.address(box.location)}">${Freezer.code(box.location)}</span></span>
+            <span class="box-sub"><span>${box.occupied} / ${SLOT_COUNT} 格</span><span class="box-pct" title="${escapeHtml(Freezer.address(box.location))}">${escapeHtml(Freezer.shortAddress(box.location))}</span></span>
             <span class="box-progress" aria-hidden="true"><i style="width:${pct}%"></i></span>
           </span>
         </button>`;
@@ -647,7 +649,8 @@ async function loadInitial() {
 
     state.activeBoxId = targetId;
     if (targetId) {
-      const detail = await api(`/api/boxes/${encodeURIComponent(targetId)}`);
+      const detail = await api(`/api/boxes/${encodeURIComponent(targetId)}?overview=1`);
+      applyOverview(detail);
       state.box = detail.box;
       rememberBox(targetId);
     }
@@ -668,6 +671,14 @@ async function loadInitial() {
   }
 }
 
+function checkSearchHit(box, expected) {
+  const record = box.slots.find(r => r.slot === expected.slot);
+  if (record && ['strainName','species','storageDate','notes','updatedAt'].every(k =>
+    (record[k] || '') === (expected[k] || ''))) return true;
+  toast('该格记录已变更，请重新搜索。', 'error');
+  return false;
+}
+
 async function selectBox(boxId, options = {}) {
   if (!boxId) return;
   if (state.savingSlot) {
@@ -677,8 +688,13 @@ async function selectBox(boxId, options = {}) {
   const seq = ++state.boxSeq;
   const sameBox = !!(state.box && state.box.id === boxId);
   try {
-    const data = await api(`/api/boxes/${encodeURIComponent(boxId)}`);
+    const data = await api(`/api/boxes/${encodeURIComponent(boxId)}?overview=1`);
     if (seq !== state.boxSeq) return;
+    if (options.expected && !checkSearchHit(data.box, options.expected)) {
+      if (state.view === 'inventory') await loadInventory();
+      return;
+    }
+    applyOverview(data);
 
     const hadDrawer = !!state.drawerSlot;
     if (hadDrawer) closeDrawer({ skipHistory: true, force: true });
@@ -764,14 +780,15 @@ async function loadInventory() {
   renderInventoryView();
   try {
     const data = await api('/api/strains');
-    if (seq !== inv.seq) return;
+    if (seq !== inv.seq || state.view !== 'inventory') return;
+    applyOverview(data);
     inv.items = Array.isArray(data.items) ? data.items : [];
     inv.loading = false;
     inv.loaded = true;
     inv.error = '';
-    renderInventoryView();
+    renderAll();
   } catch (err) {
-    if (seq !== inv.seq) return;
+    if (seq !== inv.seq || state.view !== 'inventory') return;
     inv.loading = false;
     inv.error = friendlyError(err);
     renderInventoryView();
@@ -788,9 +805,14 @@ function inventoryBoxCounts() {
 
 function syncInventoryBoxOptions() {
   const inv = state.inventory;
+  Freezer.setOptions(els.invFreezerFilter, inv.freezerFilter, false, [
+    new Option('全部冰箱', ''), new Option('未定位', '-'),
+  ]);
+  if (els.invFreezerFilter.selectedIndex === -1) inv.freezerFilter = els.invFreezerFilter.value = '';
   const counts = inventoryBoxCounts();
-  const key = `${inv.items.length}#${state.boxes.map((b) => `${b.id}:${b.name}:${counts.get(b.id) || 0}`).join('|')}`;
-  if (inv.boxFilter && !state.boxes.some((b) => b.id === inv.boxFilter)) {
+  const visible = state.boxes.filter(b => !inv.freezerFilter || (b.location?.freezerId || '-') === inv.freezerFilter);
+  const key = `${inv.items.length}#${visible.map((b) => `${b.id}:${b.name}:${counts.get(b.id) || 0}`).join('|')}`;
+  if (inv.boxFilter && !visible.some((b) => b.id === inv.boxFilter)) {
     inv.boxFilter = '';
   }
   if (inv.boxOptionsKey === key) {
@@ -799,6 +821,7 @@ function syncInventoryBoxOptions() {
   }
   const options = ['<option value="">全部保种盒</option>'];
   state.boxes.forEach((box, idx) => {
+    if (inv.freezerFilter && (box.location?.freezerId || '-') !== inv.freezerFilter) return;
     options.push(`<option value="${escapeHtml(box.id)}">${pad2(idx + 1)} · ${escapeHtml(box.name)}（${counts.get(box.id) || 0} 株）</option>`);
   });
   els.invBoxFilter.innerHTML = options.join('');
@@ -812,6 +835,7 @@ function filteredInventory() {
   const boxIndex = new Map(state.boxes.map((b, i) => [b.id, i]));
   let list = inv.items.slice();
 
+  if (inv.freezerFilter) list = list.filter(r => (r.location?.freezerId || '-') === inv.freezerFilter);
   if (inv.boxFilter) list = list.filter((r) => r.boxId === inv.boxFilter);
   if (q) {
     list = list.filter((r) => [r.strainName, r.species, r.notes, r.storageDate, r.boxName, pad2(r.slot), String(r.slot)]
@@ -895,7 +919,7 @@ function renderInventoryRows() {
   } else if (!total) {
     els.invCountText.textContent = '还没有菌株记录';
   } else {
-    const filteredOn = !!(inv.q.trim() || inv.boxFilter);
+    const filteredOn = !!(inv.q.trim() || inv.boxFilter || inv.freezerFilter);
     els.invCountText.textContent = filteredOn
       ? `筛选出 ${filtered.length} 株 · 全部共 ${total} 株`
       : `共 ${total} 株菌株 · 分布在 ${state.boxes.length} 个保种盒`;
@@ -934,9 +958,9 @@ function renderInventoryRows() {
     return `
       <tr class="inv-row" tabindex="0" data-inv-box="${escapeHtml(r.boxId)}" data-inv-slot="${r.slot}" aria-label="打开「${escapeHtml(r.boxName)}」第 ${r.slot} 格，${escapeHtml(r.strainName)}">
         <td class="inv-box"><span class="inv-box-badge">${idx >= 0 ? pad2(idx + 1) : '—'}</span><span class="inv-box-name">${highlightText(r.boxName, q)}</span>
-          <span class="fz-inv-location" title="${Freezer.code(r.location)}">${Freezer.address(r.location)}</span>
+          <span class="fz-inv-location" title="${Freezer.code(r.location)}">${escapeHtml(Freezer.address(r.location))}</span>
         </td>
-        <td><span class="inv-slot">${pad2(r.slot)}</span></td>
+        <td class="inv-position"><span class="inv-slot">${pad2(r.slot)}</span></td>
         <td class="inv-name">${highlightText(r.strainName, q)}</td>
         <td class="inv-species"${r.species ? ` title="${escapeHtml(r.species)}"` : ''}>${r.species ? highlightText(speciesShort, q) : '<span class="inv-dash">—</span>'}</td>
         <td class="inv-date">${r.storageDate ? escapeHtml(r.storageDate) : '<span class="inv-dash">—</span>'}</td>
@@ -953,13 +977,16 @@ function openInventoryRow(boxId, slot) {
     return;
   }
   if (!boxId || !slot) return;
-  selectBox(boxId, { slot, fromSearch: true });
+  const expected = state.inventory.items.find(r => r.boxId === boxId && r.slot === slot);
+  if (expected) selectBox(boxId, { slot, fromSearch: true, expected });
 }
 
 function clearInventoryFilters() {
   const inv = state.inventory;
   inv.q = '';
   inv.boxFilter = '';
+  inv.freezerFilter = '';
+  syncInventoryBoxOptions();
   els.invSearch.value = '';
   els.invBoxFilter.value = '';
   renderInventoryRows();
@@ -976,7 +1003,7 @@ function exportInventoryCsv() {
     toast('当前没有可导出的菌株记录', 'error');
     return;
   }
-  const header = ['保种盒', '位置', '菌株名称/编号', '物种', '保藏日期', '备注', '最近更新', '冰箱位置', '盒位码'];
+  const header = ['保种盒', '位置', '菌株名称/编号', '物种', '保藏日期', '备注', '最近更新', '冰箱位置', '盒位码', '冰箱名称'];
   const lines = [header.map(csvEscape).join(',')];
   for (const r of rows) {
     lines.push([
@@ -989,6 +1016,7 @@ function exportInventoryCsv() {
       formatCsvTime(r.updatedAt),
       Freezer.address(r.location),
       r.location ? Freezer.code(r.location) : '',
+      Freezer.name(r.location),
     ].map(csvEscape).join(','));
   }
   const csv = `\ufeff${lines.join('\r\n')}\r\n`;
@@ -1640,7 +1668,7 @@ function openTransferModal(mode) {
   els.transferCancelBtn.disabled = false;
   els.transferBoxSelect.disabled = false;
 
-  els.transferBoxSelect.innerHTML = state.boxes.map((box, idx) => `<option value="${escapeHtml(box.id)}">${pad2(idx + 1)} · ${escapeHtml(box.name)} · ${Freezer.code(box.location)}</option>`).join('');
+  els.transferBoxSelect.innerHTML = state.boxes.map((box, idx) => `<option value="${escapeHtml(box.id)}">${pad2(idx + 1)} · ${escapeHtml(box.name)} · ${escapeHtml(Freezer.shortAddress(box.location))}</option>`).join('');
   els.transferBoxSelect.value = t.targetBoxId;
 
   setTransferError('');
@@ -1688,7 +1716,7 @@ async function loadTransferTarget(boxId) {
     const data = await api(`/api/boxes/${encodeURIComponent(boxId)}`);
     if (seq !== t.detailSeq || !t.open) return;
     t.targetDetail = data.box;
-    $('transferLocation').textContent = Freezer.address(data.box.location);
+    $('transferLocation').textContent = Freezer.address(data.box.location, data.freezers);
     t.detailLoading = false;
     renderTransferGrid();
   } catch (err) {
@@ -2046,6 +2074,7 @@ async function runSearch() {
   try {
     const data = await api(`/api/search?${params.toString()}`);
     if (seq !== state.search.seq) return;
+    state.search.freezers = data.freezers;
     state.search.loading = false;
     state.search.results = Array.isArray(data.results) ? data.results : [];
     state.search.matchedBoxes = data.matchedBoxes || [];
@@ -2175,7 +2204,7 @@ function renderSearch() {
           <span class="result-group-count">${group.items.length ? group.items.length + ' 株' : group.occupied ? '打开查看' : '空盒'}</span>
         </div>
         <button type="button" class="fz-result-path" data-show-position="${escapeHtml(groupId)}">
-          ${group.location ? Freezer.address(group.location) : '未定位 · 选择冰箱位置'}
+          ${group.location ? escapeHtml(Freezer.address(group.location, s.freezers)) : '未定位 · 选择冰箱位置'}
           <b>${group.location ? '查看地图' : '去定位'}</b>
         </button>`;
     for (const r of group.items) {
@@ -2208,8 +2237,9 @@ function jumpToResult(boxId, slot) {
     return;
   }
   if (!boxId || !slot) return;
+  const expected = state.search.results.find(r => r.boxId === boxId && r.slot === slot);
   closeSearchPanel({ clear: true });
-  selectBox(boxId, { slot, fromSearch: true });
+  if (expected) selectBox(boxId, { slot, fromSearch: true, expected });
 }
 
 /* --------------------------------------------------------------------------
@@ -2266,7 +2296,7 @@ async function handleImportFile() {
 
   openConfirm({
     title: '导入备份并替换现有数据？',
-    desc: `备份文件包含 ${counts.boxes} 个保种盒、${counts.strains} 株菌株。${parsed.layout ? '冰箱布局和盒位也会从备份恢复。' : '保留现有冰箱布局，缺少位置的盒会标为未定位。'}导入后会替换当前的 ${state.stats.boxes} 个保种盒、${state.stats.strains} 株菌株，且无法撤销。`,
+    desc: `备份文件包含 ${counts.boxes} 个保种盒、${counts.strains} 株菌株。${parsed.freezers || parsed.layout ? '现有冰箱和布局将替换为备份中的 ' + (parsed.freezers?.length || 1) + ' 台冰箱及其盒位。' : '保留现有冰箱布局，缺少位置的盒会标为未定位。'}导入后会替换当前的 ${state.stats.boxes} 个保种盒、${state.stats.strains} 株菌株，且无法撤销。`,
     okLabel: '替换并导入',
     busyLabel: '正在导入…',
     onConfirm: async () => {
@@ -2295,7 +2325,20 @@ async function handleImportFile() {
    -------------------------------------------------------------------------- */
 
 function bindEvents() {
+  const smallScreen = window.matchMedia('(max-width: 560px)');
+  const fullPlaceholder = els.searchInput.placeholder;
+  const sizeSearch = () => { els.searchInput.placeholder = smallScreen.matches ? '搜索菌株' : fullPlaceholder; };
+  smallScreen.addEventListener('change', sizeSearch);
+  sizeSearch();
+  $('plateMode').onclick = () => {
+    const detailed = $('plate').classList.toggle('show-names');
+    $('plateMode').textContent = detailed ? '仅看格号' : '显示名称';
+    $('plateMode').setAttribute('aria-pressed', String(detailed));
+    els.plateScroll.scrollLeft = 0;
+    requestAnimationFrame(updateScrollHint);
+  };
   Freezer.bind();
+  SmartSearch.bind();
   // Sidebar / mobile navigation
   els.menuBtn.addEventListener('click', () => {
     if (isSidebarOpen()) closeSidebar();
@@ -2314,6 +2357,12 @@ function bindEvents() {
   // Inventory view
   els.invSearch.addEventListener('input', () => {
     state.inventory.q = els.invSearch.value;
+    renderInventoryRows();
+  });
+  els.invFreezerFilter.addEventListener('change', () => {
+    state.inventory.freezerFilter = els.invFreezerFilter.value;
+    state.inventory.boxFilter = '';
+    syncInventoryBoxOptions();
     renderInventoryRows();
   });
   els.invBoxFilter.addEventListener('change', () => {
