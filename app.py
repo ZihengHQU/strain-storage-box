@@ -42,6 +42,8 @@ LAN_ENABLED = False
 MAX_BODY = 20 * 1024 * 1024
 SLOT_MIN, SLOT_MAX = 1, 81
 SEARCH_LIMIT = 100
+DEFAULT_LAYOUT = {"columns": 3, "upper": [4, 5], "lower": [5, 4]}
+LOCATION_FIELDS = ("layer", "rack", "row", "column", "depth")
 CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
@@ -107,7 +109,31 @@ def init_db() -> None:
 
             CREATE INDEX IF NOT EXISTS idx_slots_box ON slots(box_id);
             CREATE INDEX IF NOT EXISTS idx_slots_updated ON slots(updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS freezer_layout (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                layout TEXT NOT NULL
+            );
+
+            -- Existing boxes have no row here until explicitly placed.
+            CREATE TABLE IF NOT EXISTS box_locations (
+                box_id TEXT PRIMARY KEY REFERENCES boxes(id) ON DELETE CASCADE,
+                layer TEXT NOT NULL CHECK (layer IN ('upper', 'lower')),
+                rack INTEGER NOT NULL CHECK (rack BETWEEN 1 AND 2),
+                row INTEGER NOT NULL CHECK (row BETWEEN 1 AND 15),
+                column INTEGER NOT NULL CHECK (column BETWEEN 1 AND 8),
+                depth INTEGER NOT NULL CHECK (depth BETWEEN 1 AND 4),
+                UNIQUE (layer, rack, row, column, depth)
+            );
+
+            CREATE VIEW IF NOT EXISTS located_boxes AS
+                SELECT b.*, b.rowid AS box_order, l.layer, l.rack, l.row, l.column, l.depth
+                FROM boxes b LEFT JOIN box_locations l ON b.id = l.box_id;
             """
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO freezer_layout (id, layout) VALUES (1, ?)",
+            (json.dumps(DEFAULT_LAYOUT),),
         )
         conn.commit()
 
@@ -116,13 +142,29 @@ def new_box_id() -> str:
     return "box_" + uuid.uuid4().hex[:12]
 
 
+def get_layout(conn: sqlite3.Connection) -> dict:
+    return json.loads(conn.execute("SELECT layout FROM freezer_layout WHERE id = 1").fetchone()[0])
+
+
+def read_location(row: sqlite3.Row) -> dict | None:
+    if row["layer"] is None:
+        return None
+    return {key: row[key] for key in LOCATION_FIELDS}
+
+
+def location_code(loc: dict) -> str:
+    layer = "U" if loc["layer"] == "upper" else "L"
+    column = chr(64 + loc["column"])
+    return f"{layer}{loc['rack']}-{column}{loc['row']:02d}-{loc['depth']}"
+
+
 def get_box_summaries(conn: sqlite3.Connection) -> list[dict]:
     rows = conn.execute(
         """
-        SELECT b.id, b.name, b.note, b.created_at, b.updated_at,
+        SELECT b.*,
                (SELECT COUNT(*) FROM slots s WHERE s.box_id = b.id) AS occupied
-        FROM boxes b
-        ORDER BY b.created_at ASC, b.rowid ASC
+        FROM located_boxes b
+        ORDER BY b.created_at ASC, b.box_order ASC
         """
     ).fetchall()
     return [
@@ -130,6 +172,7 @@ def get_box_summaries(conn: sqlite3.Connection) -> list[dict]:
             "id": r["id"],
             "name": r["name"],
             "note": r["note"] or "",
+            "location": read_location(r),
             "createdAt": r["created_at"],
             "updatedAt": r["updated_at"],
             "occupied": int(r["occupied"]),
@@ -157,12 +200,7 @@ def get_stats(conn: sqlite3.Connection) -> dict:
 
 
 def get_box_detail(conn: sqlite3.Connection, box_id: str) -> dict:
-    row = conn.execute(
-        "SELECT id, name, note, created_at, updated_at FROM boxes WHERE id = ?",
-        (box_id,),
-    ).fetchone()
-    if row is None:
-        raise ApiError(404, "这个保种盒不存在，可能已被删除", "box_not_found")
+    row = get_box_or_404(conn, box_id)
     slot_rows = conn.execute(
         """
         SELECT slot, strain_name, species, storage_date, notes, updated_at
@@ -174,6 +212,7 @@ def get_box_detail(conn: sqlite3.Connection, box_id: str) -> dict:
         "id": row["id"],
         "name": row["name"],
         "note": row["note"] or "",
+        "location": read_location(row),
         "createdAt": row["created_at"],
         "updatedAt": row["updated_at"],
         "occupied": len(slot_rows),
@@ -192,7 +231,7 @@ def get_box_detail(conn: sqlite3.Connection, box_id: str) -> dict:
 
 
 def snapshot(conn: sqlite3.Connection) -> dict:
-    return {"boxes": get_box_summaries(conn), "stats": get_stats(conn)}
+    return {"boxes": get_box_summaries(conn), "stats": get_stats(conn), "layout": get_layout(conn)}
 
 
 # ---------------------------------------------------------------------------
@@ -219,6 +258,65 @@ def validate_box_name(value) -> str:
 
 def validate_box_note(value) -> str:
     return clean_text(value, "备注", 160)
+
+
+def validate_layout(value) -> dict:
+    if not isinstance(value, dict) or type(value.get("columns")) is not int or not 1 <= value["columns"] <= 8:
+        raise ApiError(400, "冰箱列数应为 1–8 之间的整数", "invalid_layout")
+    layout = {"columns": value["columns"]}
+    for layer, title in (("upper", "上层"), ("lower", "下层")):
+        rows = value.get(layer)
+        if (not isinstance(rows, list) or len(rows) != 2
+                or any(type(n) is not int or not 0 <= n <= 15 for n in rows) or not sum(rows)):
+            raise ApiError(400, f"{title}每架应为 0–15 排，合计至少 1 排", "invalid_layout")
+        layout[layer] = rows
+    return layout
+
+
+def fits_layout(loc: dict, layout: dict) -> bool:
+    return loc["column"] <= layout["columns"] and loc["row"] <= layout[loc["layer"]][loc["rack"] - 1]
+
+
+def validate_location(value, layout: dict) -> dict | None:
+    if value is None:
+        return None
+    if (not isinstance(value, dict) or value.get("layer") not in ("upper", "lower")
+            or any(type(value.get(k)) is not int or value[k] < 1 for k in LOCATION_FIELDS[1:])
+            or value["rack"] > 2 or value["depth"] > 4):
+        raise ApiError(400, "请选择层、架、排、列和从外到里的第 1–4 个盒位", "invalid_location")
+    if not fits_layout(value, layout):
+        raise ApiError(400, "这个位置超出了冰箱布局，请重新选择", "invalid_location")
+    return {k: value[k] for k in LOCATION_FIELDS}
+
+
+def set_location(conn: sqlite3.Connection, box_id: str, loc: dict | None) -> None:
+    if loc is None:
+        conn.execute("DELETE FROM box_locations WHERE box_id = ?", (box_id,))
+        return
+    try:
+        conn.execute(
+            """
+            INSERT INTO box_locations (box_id, layer, rack, row, column, depth)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(box_id) DO UPDATE SET layer = excluded.layer, rack = excluded.rack,
+                row = excluded.row, column = excluded.column, depth = excluded.depth
+            """,
+            (box_id, *(loc[k] for k in LOCATION_FIELDS)),
+        )
+    except sqlite3.IntegrityError as exc:
+        raise ApiError(409, f"盒位 {location_code(loc)} 已被占用，请选择其他位置", "location_occupied") from exc
+
+
+def save_layout(conn: sqlite3.Connection, layout: dict) -> None:
+    for box in conn.execute("SELECT * FROM located_boxes WHERE layer IS NOT NULL"):
+        loc = read_location(box)
+        if not fits_layout(loc, layout):
+            raise ApiError(
+                409,
+                f"「{box['name']}」仍在 {location_code(loc)}，请先将它移出该位置再缩小布局",
+                "layout_occupied",
+            )
+    conn.execute("UPDATE freezer_layout SET layout = ? WHERE id = 1", (json.dumps(layout),))
 
 
 def validate_slot_payload(data: dict) -> dict:
@@ -258,7 +356,7 @@ def ensure_unique_name(conn: sqlite3.Connection, name: str, exclude_id: str | No
 
 def get_box_or_404(conn: sqlite3.Connection, box_id: str) -> sqlite3.Row:
     row = conn.execute(
-        "SELECT id, name, note, created_at, updated_at FROM boxes WHERE id = ?",
+        "SELECT * FROM located_boxes WHERE id = ?",
         (box_id,),
     ).fetchone()
     if row is None:
@@ -284,6 +382,7 @@ def serialize_search_row(r: sqlite3.Row) -> dict:
     return {
         "boxId": r["box_id"],
         "boxName": r["box_name"],
+        "location": read_location(r),
         "slot": int(r["slot"]),
         "strainName": r["strain_name"],
         "species": r["species"] or "",
@@ -291,6 +390,32 @@ def serialize_search_row(r: sqlite3.Row) -> dict:
         "notes": r["notes"] or "",
         "updatedAt": r["updated_at"],
     }
+
+
+def location_text(loc: dict | None) -> str:
+    if loc is None:
+        return "未定位"
+    level = "上层" if loc["layer"] == "upper" else "下层"
+    shelf = "上架" if loc["rack"] == 1 else "下架"
+    side = {1: "最外侧 靠门", 4: "最内侧 最里侧 最里面 靠内壁"}.get(loc["depth"], "")
+    return (f"{location_code(loc)} {level} {shelf} 第{loc['row']}排 "
+            f"{chr(64 + loc['column'])}列 外起第{loc['depth']}盒 {side}")
+
+
+def matching_boxes(conn: sqlite3.Connection, query: str, box_id: str | None) -> list[dict]:
+    needle = query.casefold()
+    terms = re.findall(r"[^\s·›/→（）()]+", needle)
+    matches = []
+    for box in get_box_summaries(conn):
+        if box_id and box["id"] != box_id:
+            continue
+        # Leave bare numbers available for slot and name searches.
+        address = location_text(box["location"]).casefold().replace(" ", "")
+        if needle in box["name"].casefold() or (
+            terms and not needle.isdecimal() and all(term in address for term in terms)
+        ):
+            matches.append(box)
+    return matches
 
 
 def search_records(conn: sqlite3.Connection, query: str, box_id: str | None) -> dict:
@@ -315,9 +440,10 @@ def search_records(conn: sqlite3.Connection, query: str, box_id: str | None) -> 
         )
         rows = conn.execute(
             f"""
-            SELECT s.box_id, b.name AS box_name, s.slot, s.strain_name, s.species,
+            SELECT s.box_id, b.name AS box_name, b.layer, b.rack, b.row, b.column, b.depth,
+                   s.slot, s.strain_name, s.species,
                    s.storage_date, s.notes, s.updated_at
-            FROM slots s JOIN boxes b ON b.id = s.box_id
+            FROM slots s JOIN located_boxes b ON b.id = s.box_id
             WHERE {clause}
             ORDER BY s.updated_at DESC, s.slot ASC
             LIMIT 8
@@ -327,6 +453,7 @@ def search_records(conn: sqlite3.Connection, query: str, box_id: str | None) -> 
         return {
             "query": "",
             "boxId": box_id or "",
+            "matchedBoxes": [],
             "total": total,
             "results": [serialize_search_row(r) for r in rows],
         }
@@ -340,10 +467,14 @@ def search_records(conn: sqlite3.Connection, query: str, box_id: str | None) -> 
         "s.species LIKE ? ESCAPE '\\'",
         "s.notes LIKE ? ESCAPE '\\'",
         "s.storage_date LIKE ? ESCAPE '\\'",
-        "b.name LIKE ? ESCAPE '\\'",
     ]
-    search_params: list = [like, like, like, like, like]
-    if query.isdigit() and SLOT_MIN <= int(query) <= SLOT_MAX:
+    search_params: list = [like, like, like, like]
+    matched_boxes = matching_boxes(conn, query, box_id)
+    if matched_boxes:
+        matched_ids = {box["id"] for box in matched_boxes}
+        conn.create_function("matches_box", 1, matched_ids.__contains__)
+        conditions.append("matches_box(s.box_id)")
+    if query.isdecimal() and SLOT_MIN <= int(query) <= SLOT_MAX:
         conditions.append("s.slot = ?")
         search_params.append(int(query))
 
@@ -364,9 +495,10 @@ def search_records(conn: sqlite3.Connection, query: str, box_id: str | None) -> 
     )
     rows = conn.execute(
         f"""
-        SELECT s.box_id, b.name AS box_name, s.slot, s.strain_name, s.species,
+        SELECT s.box_id, b.name AS box_name, b.layer, b.rack, b.row, b.column, b.depth,
+               s.slot, s.strain_name, s.species,
                s.storage_date, s.notes, s.updated_at
-        FROM slots s JOIN boxes b ON b.id = s.box_id
+        FROM slots s JOIN located_boxes b ON b.id = s.box_id
         WHERE {where_sql}
         ORDER BY
             CASE
@@ -383,6 +515,7 @@ def search_records(conn: sqlite3.Connection, query: str, box_id: str | None) -> 
     return {
         "query": query,
         "boxId": box_id or "",
+        "matchedBoxes": matched_boxes,
         "total": total,
         "results": [serialize_search_row(r) for r in rows],
     }
@@ -392,10 +525,11 @@ def list_strains(conn: sqlite3.Connection) -> dict:
     """Return every stored strain across all boxes, in box + slot order."""
     rows = conn.execute(
         """
-        SELECT s.box_id, b.name AS box_name, s.slot, s.strain_name, s.species,
+        SELECT s.box_id, b.name AS box_name, b.layer, b.rack, b.row, b.column, b.depth,
+               s.slot, s.strain_name, s.species,
                s.storage_date, s.notes, s.updated_at
-        FROM slots s JOIN boxes b ON b.id = s.box_id
-        ORDER BY b.created_at ASC, b.rowid ASC, s.slot ASC
+        FROM slots s JOIN located_boxes b ON b.id = s.box_id
+        ORDER BY b.created_at ASC, b.box_order ASC, s.slot ASC
         """
     ).fetchall()
     items = [serialize_search_row(r) for r in rows]
@@ -412,6 +546,7 @@ def export_payload(conn: sqlite3.Connection) -> dict:
                 "id": detail["id"],
                 "name": detail["name"],
                 "note": detail["note"],
+                "location": detail["location"],
                 "createdAt": detail["createdAt"],
                 "updatedAt": detail["updatedAt"],
                 "slots": detail["slots"],
@@ -419,13 +554,14 @@ def export_payload(conn: sqlite3.Connection) -> dict:
         )
     return {
         "app": "strainbox",
-        "version": 1,
+        "version": 2,
         "exportedAt": utc_now(),
+        "layout": get_layout(conn),
         "boxes": boxes,
     }
 
 
-def normalize_import(raw) -> list[dict]:
+def normalize_import(raw, layout: dict) -> list[dict]:
     if not isinstance(raw, dict):
         raise ApiError(400, "备份文件格式不正确：缺少数据对象")
     raw_boxes = raw.get("boxes")
@@ -436,6 +572,7 @@ def normalize_import(raw) -> list[dict]:
     normalized: list[dict] = []
     seen_ids: set[str] = set()
     seen_names: set[str] = set()
+    seen_positions: set[str] = set()
 
     for index, raw_box in enumerate(raw_boxes, start=1):
         label = f"第 {index} 个保种盒"
@@ -444,12 +581,18 @@ def normalize_import(raw) -> list[dict]:
         try:
             name = validate_box_name(raw_box.get("name"))
             note = validate_box_note(raw_box.get("note", ""))
+            loc = validate_location(raw_box.get("location"), layout)
         except ApiError as exc:
             raise ApiError(400, f"备份文件{label}：{exc.message}")
         folded = name.casefold()
         if folded in seen_names:
             raise ApiError(400, f"备份文件中存在重名保种盒「{name}」")
         seen_names.add(folded)
+        if loc:
+            code = location_code(loc)
+            if code in seen_positions:
+                raise ApiError(400, f"备份文件中有多个保种盒占用了 {code}", "location_occupied")
+            seen_positions.add(code)
 
         raw_id = raw_box.get("id")
         box_id = str(raw_id) if isinstance(raw_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", raw_id) else ""
@@ -499,6 +642,7 @@ def normalize_import(raw) -> list[dict]:
                 "id": box_id,
                 "name": name,
                 "note": note,
+                "location": loc,
                 "created_at": created_at,
                 "updated_at": updated_at,
                 "slots": [slots[k] for k in sorted(slots)],
@@ -508,17 +652,22 @@ def normalize_import(raw) -> list[dict]:
 
 
 def import_payload(raw) -> dict:
-    boxes = normalize_import(raw)
     now = utc_now()
     with closing(connect()) as conn:
         try:
             conn.execute("BEGIN IMMEDIATE")
+            # Backups created before locations existed keep the appliance settings.
+            layout = validate_layout(raw["layout"]) if isinstance(raw, dict) and "layout" in raw else get_layout(conn)
+            boxes = normalize_import(raw, layout)
             conn.execute("DELETE FROM boxes")
+            save_layout(conn, layout)
             for box in boxes:
                 conn.execute(
                     "INSERT INTO boxes (id, name, note, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
                     (box["id"], box["name"], box["note"], box["created_at"], box["updated_at"]),
                 )
+                if box["location"]:
+                    set_location(conn, box["id"], box["location"])
                 for slot in box["slots"]:
                     conn.execute(
                         """
@@ -535,11 +684,11 @@ def import_payload(raw) -> dict:
                             slot["updated_at"],
                         ),
                     )
+            result = snapshot(conn)
             conn.commit()
         except Exception:
             conn.rollback()
             raise
-        result = snapshot(conn)
         result["importedAt"] = now
         return result
 
@@ -569,6 +718,7 @@ def transfer_slot(source_box_id: str, source_slot: int, data: dict) -> dict:
     with closing(connect()) as conn:
         try:
             with conn:
+                conn.execute("BEGIN IMMEDIATE")
                 source_box = get_box_or_404(conn, source_box_id)
                 source = conn.execute(
                     """
@@ -625,12 +775,12 @@ def transfer_slot(source_box_id: str, source_slot: int, data: dict) -> dict:
                 conn.execute(
                     "UPDATE boxes SET updated_at = ? WHERE id = ?", (now, target_box_id)
                 )
+                result = snapshot(conn)
+                result["sourceBox"] = get_box_detail(conn, source_box_id)
+                result["targetBox"] = get_box_detail(conn, target_box_id)
         except sqlite3.IntegrityError:
             raise ApiError(409, "目标保种盒不存在或已被删除", "box_not_found")
 
-        result = snapshot(conn)
-        result["sourceBox"] = get_box_detail(conn, source_box_id)
-        result["targetBox"] = get_box_detail(conn, target_box_id)
         result["transferred"] = {
             "mode": mode,
             "strainName": source["strain_name"],
@@ -754,6 +904,7 @@ class StrainBoxHandler(BaseHTTPRequestHandler):
         # /api/export
         if path == "/api/export" and method == "GET":
             with closing(connect()) as conn:
+                conn.execute("BEGIN")
                 payload = export_payload(conn)
             stamp = datetime.now().strftime("%Y%m%d-%H%M")
             filename = f"strainbox-backup-{stamp}.json"
@@ -777,6 +928,7 @@ class StrainBoxHandler(BaseHTTPRequestHandler):
             q = (query.get("q") or [""])[0]
             box_id = (query.get("boxId") or [""])[0].strip()
             with closing(connect()) as conn:
+                conn.execute("BEGIN")
                 result = search_records(conn, q, box_id or None)
             self.send_json(200, result)
             return
@@ -788,11 +940,22 @@ class StrainBoxHandler(BaseHTTPRequestHandler):
             self.send_json(200, result)
             return
 
+        if path == "/api/layout" and method == "PUT":
+            layout = validate_layout(self.read_json())
+            with closing(connect()) as conn, conn:
+                conn.execute("BEGIN IMMEDIATE")
+                save_layout(conn, layout)
+                result = snapshot(conn)
+            self.send_json(200, result)
+            return
+
         # /api/boxes
         if path == "/api/boxes":
             if method == "GET":
                 with closing(connect()) as conn:
-                    self.send_json(200, snapshot(conn))
+                    conn.execute("BEGIN")
+                    result = snapshot(conn)
+                self.send_json(200, result)
                 return
             if method == "POST":
                 self.create_box()
@@ -830,8 +993,11 @@ class StrainBoxHandler(BaseHTTPRequestHandler):
             box_id = unquote(match.group(1))
             if method == "GET":
                 with closing(connect()) as conn:
-                    detail = get_box_detail(conn, box_id)
-                self.send_json(200, {"box": detail})
+                    conn.execute("BEGIN")
+                    result = {"box": get_box_detail(conn, box_id)}
+                    if query.get("overview") == ["1"]:
+                        result.update(snapshot(conn))
+                self.send_json(200, result)
                 return
             if method == "PATCH":
                 self.update_box(box_id)
@@ -851,40 +1017,36 @@ class StrainBoxHandler(BaseHTTPRequestHandler):
         note = validate_box_note(data.get("note", ""))
         now = utc_now()
         box_id = new_box_id()
-        with closing(connect()) as conn:
-            try:
-                with conn:
-                    ensure_unique_name(conn, name)
-                    conn.execute(
-                        "INSERT INTO boxes (id, name, note, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-                        (box_id, name, note, now, now),
-                    )
-            except sqlite3.IntegrityError:
-                raise ApiError(409, f"已存在名为「{name}」的保种盒，请换一个名称", "box_name_exists")
+        with closing(connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            ensure_unique_name(conn, name)
+            loc = validate_location(data.get("location"), get_layout(conn))
+            conn.execute(
+                "INSERT INTO boxes (id, name, note, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (box_id, name, note, now, now),
+            )
+            if loc:
+                set_location(conn, box_id, loc)
             result = snapshot(conn)
             result["box"] = get_box_detail(conn, box_id)
         self.send_json(201, result)
 
     def update_box(self, box_id: str) -> None:
         data = self.read_json()
-        with closing(connect()) as conn:
-            try:
-                with conn:
-                    current = get_box_or_404(conn, box_id)
-                    name = current["name"]
-                    note = current["note"] or ""
-                    if "name" in data:
-                        name = validate_box_name(data.get("name"))
-                    if "note" in data:
-                        note = validate_box_note(data.get("note"))
-                    ensure_unique_name(conn, name, exclude_id=box_id)
-                    now = utc_now()
-                    conn.execute(
-                        "UPDATE boxes SET name = ?, note = ?, updated_at = ? WHERE id = ?",
-                        (name, note, now, box_id),
-                    )
-            except sqlite3.IntegrityError:
-                raise ApiError(409, "已存在同名保种盒，请换一个名称", "box_name_exists")
+        with closing(connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = get_box_or_404(conn, box_id)
+            if "previousLocation" in data and data["previousLocation"] != read_location(current):
+                raise ApiError(409, "这个保种盒的位置已变更，请刷新后重试", "location_changed")
+            name = validate_box_name(data["name"]) if "name" in data else current["name"]
+            note = validate_box_note(data["note"]) if "note" in data else current["note"]
+            ensure_unique_name(conn, name, exclude_id=box_id)
+            if "location" in data:
+                set_location(conn, box_id, validate_location(data["location"], get_layout(conn)))
+            conn.execute(
+                "UPDATE boxes SET name = ?, note = ?, updated_at = ? WHERE id = ?",
+                (name, note, utc_now(), box_id),
+            )
             result = snapshot(conn)
             result["box"] = get_box_detail(conn, box_id)
         self.send_json(200, result)
@@ -892,6 +1054,7 @@ class StrainBoxHandler(BaseHTTPRequestHandler):
     def delete_box(self, box_id: str) -> None:
         with closing(connect()) as conn:
             with conn:
+                conn.execute("BEGIN IMMEDIATE")
                 current = get_box_or_404(conn, box_id)
                 occupied = int(
                     conn.execute(
@@ -899,7 +1062,7 @@ class StrainBoxHandler(BaseHTTPRequestHandler):
                     ).fetchone()[0]
                 )
                 conn.execute("DELETE FROM boxes WHERE id = ?", (box_id,))
-            result = snapshot(conn)
+                result = snapshot(conn)
             result["deleted"] = {
                 "id": current["id"],
                 "name": current["name"],
@@ -913,6 +1076,7 @@ class StrainBoxHandler(BaseHTTPRequestHandler):
         now = utc_now()
         with closing(connect()) as conn:
             with conn:
+                conn.execute("BEGIN IMMEDIATE")
                 get_box_or_404(conn, box_id)
                 conn.execute(
                     """
@@ -938,14 +1102,15 @@ class StrainBoxHandler(BaseHTTPRequestHandler):
                 conn.execute(
                     "UPDATE boxes SET updated_at = ? WHERE id = ?", (now, box_id)
                 )
-            result = snapshot(conn)
-            result["box"] = get_box_detail(conn, box_id)
+                result = snapshot(conn)
+                result["box"] = get_box_detail(conn, box_id)
         self.send_json(200, result)
 
     def clear_slot(self, box_id: str, slot_no: int) -> None:
         now = utc_now()
         with closing(connect()) as conn:
             with conn:
+                conn.execute("BEGIN IMMEDIATE")
                 get_box_or_404(conn, box_id)
                 cursor = conn.execute(
                     "DELETE FROM slots WHERE box_id = ? AND slot = ?", (box_id, slot_no)
@@ -955,8 +1120,8 @@ class StrainBoxHandler(BaseHTTPRequestHandler):
                 conn.execute(
                     "UPDATE boxes SET updated_at = ? WHERE id = ?", (now, box_id)
                 )
-            result = snapshot(conn)
-            result["box"] = get_box_detail(conn, box_id)
+                result = snapshot(conn)
+                result["box"] = get_box_detail(conn, box_id)
         self.send_json(200, result)
 
     # ---- static files -----------------------------------------------------

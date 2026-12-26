@@ -3,11 +3,16 @@ setlocal
 cd /d "%~dp0"
 set "PORT=8000"
 
-where python >nul 2>nul
+set "PYTHON_CMD=py -3"
+py -3 -c "import app" >nul 2>nul
 if errorlevel 1 (
-  echo [ERROR] Python was not found in PATH. Please install Python 3 first.
-  pause
-  exit /b 1
+  set "PYTHON_CMD=python"
+  python -c "import app" >nul 2>nul
+  if errorlevel 1 (
+    echo [ERROR] Could not load app.py with Python 3. You can also use the EXE in dist.
+    pause
+    exit /b 1
+  )
 )
 
 echo ============================================================
@@ -22,7 +27,7 @@ echo.
 
 start "" /b powershell -NoProfile -WindowStyle Hidden -Command "Start-Sleep -Milliseconds 1500; Start-Process 'http://127.0.0.1:8000/'"
 
-python app.py
+%PYTHON_CMD% app.py
 echo.
 echo Server stopped.
 pause

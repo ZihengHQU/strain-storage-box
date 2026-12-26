@@ -166,6 +166,7 @@ const state = {
   },
 
   boxFormMode: 'create',
+  editedBox: null,
   boxFormBusy: false,
 
   confirmAction: null,
@@ -204,6 +205,7 @@ const state = {
     open: false,
     scope: 'all',
     results: [],
+    matchedBoxes: [],
     shownQuery: '',
     shownKey: '',
     total: 0,
@@ -343,7 +345,8 @@ function readLastBox() {
 
 function setHash(boxId, slot, view = 'box') {
   let next = '';
-  if (view === 'inventory') next = '#/inventory';
+  if (view === 'freezer') next = boxId ? `#/freezer/${encodeURIComponent(boxId)}` : '#/freezer';
+  else if (view === 'inventory') next = '#/inventory';
   else if (boxId) next = `#/box/${encodeURIComponent(boxId)}${slot ? `/slot/${slot}` : ''}`;
   const target = next || (location.pathname + location.search);
   if (next && location.hash !== next) {
@@ -354,6 +357,8 @@ function setHash(boxId, slot, view = 'box') {
 }
 
 function parseHash() {
+  const freezer = location.hash.match(/^#\/freezer(?:\/([A-Za-z0-9_-]+))?\/?$/i);
+  if (freezer) return { view: 'freezer', boxId: freezer[1] };
   if (/^#\/inventory\/?$/i.test(location.hash)) {
     return { view: 'inventory', boxId: null, slot: null };
   }
@@ -443,6 +448,7 @@ function endSync() {
 function applyOverview(data) {
   if (Array.isArray(data.boxes)) state.boxes = data.boxes;
   if (data.stats) state.stats = data.stats;
+  Freezer.update(data);
 }
 
 function setPageError(message) {
@@ -452,11 +458,12 @@ function setPageError(message) {
 }
 
 function renderAll() {
-  if (state.search.scope === 'current' && (!state.box || state.view === 'inventory')) {
+  if (state.search.scope === 'current' && (!state.box || state.view !== 'box')) {
     state.search.scope = 'all';
   }
   renderSidebar();
   renderWorkspace();
+  Freezer.renderNavigation();
   renderInventoryView();
   updateScopeTab();
 }
@@ -477,7 +484,7 @@ function renderSidebar() {
           <span class="box-index">${pad2(idx + 1)}</span>
           <span class="box-info">
             <span class="box-name">${escapeHtml(box.name)}</span>
-            <span class="box-sub"><span>${box.occupied} / ${SLOT_COUNT} 格</span><span class="box-pct">${full ? '已满' : pct + '%'}</span></span>
+            <span class="box-sub"><span>${box.occupied} / ${SLOT_COUNT} 格</span><span class="box-pct" title="${Freezer.address(box.location)}">${Freezer.code(box.location)}</span></span>
             <span class="box-progress" aria-hidden="true"><i style="width:${pct}%"></i></span>
           </span>
         </button>`;
@@ -508,8 +515,8 @@ function renderWorkspace() {
 
   els.loadingState.hidden = !state.initialLoading;
   els.inventoryView.hidden = state.initialLoading || !isInventory;
-  els.workspace.hidden = state.initialLoading || isInventory || !hasBox;
-  els.welcome.hidden = state.initialLoading || isInventory || hasBox || hasBoxes || !!state.pageError;
+  els.workspace.hidden = state.initialLoading || state.view !== 'box' || !hasBox;
+  els.welcome.hidden = state.initialLoading || state.view !== 'box' || hasBox || hasBoxes || !!state.pageError;
 
   if (state.initialLoading || isInventory || !hasBox) {
     if (!state.initialLoading && isInventory) {
@@ -542,6 +549,8 @@ function renderHero() {
 
   els.boxIndex.textContent = `保种盒 ${pad2(idx >= 0 ? idx + 1 : 1)}`;
   els.boxTitle.textContent = box.name;
+  $('boxLocation').innerHTML = Freezer.locationButton(box.location, '未定位 · 选择冰箱位置');
+  $('boxLocation').title = box.location ? '查看冰箱位置 ' + Freezer.code(box.location) : '选择冰箱位置';
   els.boxNote.textContent = box.note || '';
   els.boxNote.hidden = !box.note;
 
@@ -609,6 +618,15 @@ async function loadInitial() {
     applyOverview(data);
 
     const hash = parseHash();
+    if (!hash.view || hash.view === 'freezer') {
+      state.view = 'freezer';
+      state.activeBoxId = null;
+      state.initialLoading = false;
+      Freezer.focusBox(hash.boxId);
+      renderAll();
+      els.content.scrollTo({ top: 0, behavior: 'auto' });
+      return;
+    }
     if (hash.view === 'inventory') {
       state.view = 'inventory';
       state.activeBoxId = null;
@@ -799,7 +817,7 @@ function filteredInventory() {
     list = list.filter((r) => [r.strainName, r.species, r.notes, r.storageDate, r.boxName, pad2(r.slot), String(r.slot)]
       .map((v) => String(v == null ? '' : v).toLowerCase())
       .join('\n')
-      .includes(q));
+      .includes(q) || Freezer.matches(r.location, q));
   }
 
   const idxOf = (r) => (boxIndex.has(r.boxId) ? boxIndex.get(r.boxId) : 1e9);
@@ -814,6 +832,9 @@ function filteredInventory() {
   };
 
   switch (inv.sort) {
+    case 'freezer':
+      list.sort((a, b) => Freezer.compare(a.location, b.location) || byDefault(a, b));
+      break;
     case 'updated':
       list.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')) || byDefault(a, b));
       break;
@@ -912,7 +933,9 @@ function renderInventoryRows() {
     const speciesShort = truncate(r.species || '', 28);
     return `
       <tr class="inv-row" tabindex="0" data-inv-box="${escapeHtml(r.boxId)}" data-inv-slot="${r.slot}" aria-label="打开「${escapeHtml(r.boxName)}」第 ${r.slot} 格，${escapeHtml(r.strainName)}">
-        <td class="inv-box"><span class="inv-box-badge">${idx >= 0 ? pad2(idx + 1) : '—'}</span><span class="inv-box-name">${highlightText(r.boxName, q)}</span></td>
+        <td class="inv-box"><span class="inv-box-badge">${idx >= 0 ? pad2(idx + 1) : '—'}</span><span class="inv-box-name">${highlightText(r.boxName, q)}</span>
+          <span class="fz-inv-location" title="${Freezer.code(r.location)}">${Freezer.address(r.location)}</span>
+        </td>
         <td><span class="inv-slot">${pad2(r.slot)}</span></td>
         <td class="inv-name">${highlightText(r.strainName, q)}</td>
         <td class="inv-species"${r.species ? ` title="${escapeHtml(r.species)}"` : ''}>${r.species ? highlightText(speciesShort, q) : '<span class="inv-dash">—</span>'}</td>
@@ -953,7 +976,7 @@ function exportInventoryCsv() {
     toast('当前没有可导出的菌株记录', 'error');
     return;
   }
-  const header = ['保种盒', '位置', '菌株名称/编号', '物种', '保藏日期', '备注', '最近更新'];
+  const header = ['保种盒', '位置', '菌株名称/编号', '物种', '保藏日期', '备注', '最近更新', '冰箱位置', '盒位码'];
   const lines = [header.map(csvEscape).join(',')];
   for (const r of rows) {
     lines.push([
@@ -964,6 +987,8 @@ function exportInventoryCsv() {
       r.storageDate || '',
       r.notes || '',
       formatCsvTime(r.updatedAt),
+      Freezer.address(r.location),
+      r.location ? Freezer.code(r.location) : '',
     ].map(csvEscape).join(','));
   }
   const csv = `\ufeff${lines.join('\r\n')}\r\n`;
@@ -1012,18 +1037,20 @@ function setBoxNameError(message) {
   else els.boxNameInput.removeAttribute('aria-invalid');
 }
 
-function openBoxModal(mode) {
+function openBoxModal(mode, location = null) {
   if (mode === 'edit' && !state.box) return;
   state.boxFormMode = mode;
+  state.editedBox = mode === 'edit' ? state.box : null;
   state.boxFormBusy = false;
   state.boxSeq += 1;
   els.boxForm.reset();
   setBoxNameError('');
   els.boxFormMode.value = mode;
+  Freezer.setDraft(mode === 'edit' ? state.box.location : location);
 
   if (mode === 'edit') {
     els.boxModalTitle.textContent = '编辑保种盒';
-    els.boxModalDesc.textContent = '修改名称或备注，不会影响盒内的菌株记录。';
+    els.boxModalDesc.textContent = '修改名称、备注或冰箱位置，盒内的菌株记录保持不变。';
     els.boxSubmitBtn.textContent = '保存修改';
     els.boxNameInput.value = state.box.name;
     els.boxNoteInput.value = state.box.note || '';
@@ -1038,6 +1065,7 @@ function openBoxModal(mode) {
   els.boxModalClose.disabled = false;
   els.boxModal.classList.add('open');
   els.boxModal.setAttribute('aria-hidden', 'false');
+  $('app').inert = true;
 
   setTimeout(() => {
     if (!els.boxModal.classList.contains('open')) return;
@@ -1051,6 +1079,8 @@ function closeBoxModal(force = false) {
   els.boxModal.classList.remove('open');
   els.boxModal.setAttribute('aria-hidden', 'true');
   if (els.boxModal.contains(document.activeElement)) document.activeElement.blur();
+  $('app').inert = false;
+  state.editedBox = null;
 }
 
 async function submitBoxForm(event) {
@@ -1065,11 +1095,13 @@ async function submitBoxForm(event) {
   }
   setBoxNameError('');
   const note = els.boxNoteInput.value.trim();
+  const body = { name, note, ...Freezer.formFields() };
   const mode = state.boxFormMode;
   const idleLabel = mode === 'edit' ? '保存修改' : '创建保种盒';
   const busyLabel = mode === 'edit' ? '保存中…' : '创建中…';
 
   state.boxFormBusy = true;
+  els.boxForm.inert = true;
   state.boxSeq += 1;
   els.boxSubmitBtn.disabled = true;
   els.boxCancelBtn.disabled = true;
@@ -1080,14 +1112,14 @@ async function submitBoxForm(event) {
   try {
     let data;
     if (mode === 'edit') {
-      data = await api(`/api/boxes/${encodeURIComponent(state.box.id)}`, {
+      data = await api(`/api/boxes/${encodeURIComponent(state.editedBox.id)}`, {
         method: 'PATCH',
-        body: { name, note },
+        body,
       });
     } else {
       data = await api('/api/boxes', {
         method: 'POST',
-        body: { name, note },
+        body,
       });
     }
     applyOverview(data);
@@ -1104,11 +1136,27 @@ async function submitBoxForm(event) {
     toast(mode === 'edit' ? `已更新保种盒「${name}」` : `已创建保种盒「${name}」`);
     refreshSearchIfOpen();
   } catch (err) {
-    setBoxNameError(friendlyError(err));
-    els.boxNameInput.focus();
+    if (err.code?.includes('location')) {
+      await Freezer.refresh().catch(() => {});
+      if (err.code === 'location_changed' && state.editedBox) {
+        const actual = state.boxes.find(b => b.id === state.editedBox.id);
+        if (actual) {
+          state.editedBox.location = actual.location;
+          Freezer.setDraft(actual.location);
+          renderHero();
+        }
+      }
+      $('boxLocationError').textContent = friendlyError(err);
+      $('boxLocationError').hidden = false;
+      requestAnimationFrame(() => $('boxLocationPick').focus());
+    } else {
+      setBoxNameError(friendlyError(err));
+      requestAnimationFrame(() => els.boxNameInput.focus());
+    }
   } finally {
     endSync();
     state.boxFormBusy = false;
+    els.boxForm.inert = false;
     els.boxSubmitBtn.disabled = false;
     els.boxCancelBtn.disabled = false;
     els.boxModalClose.disabled = false;
@@ -1165,7 +1213,8 @@ function requestDeleteBox() {
             }
           }
         } else {
-          setHash(null);
+          state.view = 'freezer';
+          setHash(null, null, 'freezer');
           renderAll();
         }
         toast(`已删除保种盒「${data.deleted && data.deleted.name ? data.deleted.name : box.name}」`);
@@ -1372,6 +1421,7 @@ function openDrawer(slot, options = {}) {
   state.drawerSlot = slot;
   els.drawerSlotNo.textContent = pad2(slot);
   els.drawerBoxName.textContent = `保种盒 · ${state.box.name}`;
+  Freezer.setDrawerPath(state.box.location, slot);
   els.drawerTitle.textContent = rec ? '编辑菌株记录' : '登记菌株';
   els.drawerStatus.textContent = rec ? '已存菌株' : '空位';
   els.drawerStatus.classList.toggle('occupied', !!rec);
@@ -1590,7 +1640,7 @@ function openTransferModal(mode) {
   els.transferCancelBtn.disabled = false;
   els.transferBoxSelect.disabled = false;
 
-  els.transferBoxSelect.innerHTML = state.boxes.map((box, idx) => `<option value="${escapeHtml(box.id)}">${pad2(idx + 1)} · ${escapeHtml(box.name)}</option>`).join('');
+  els.transferBoxSelect.innerHTML = state.boxes.map((box, idx) => `<option value="${escapeHtml(box.id)}">${pad2(idx + 1)} · ${escapeHtml(box.name)} · ${Freezer.code(box.location)}</option>`).join('');
   els.transferBoxSelect.value = t.targetBoxId;
 
   setTransferError('');
@@ -1622,6 +1672,7 @@ function setTransferError(message) {
 }
 
 async function loadTransferTarget(boxId) {
+  $('transferLocation').textContent = '';
   const t = state.transfer;
   const seq = ++t.detailSeq;
   t.targetBoxId = boxId;
@@ -1637,6 +1688,7 @@ async function loadTransferTarget(boxId) {
     const data = await api(`/api/boxes/${encodeURIComponent(boxId)}`);
     if (seq !== t.detailSeq || !t.open) return;
     t.targetDetail = data.box;
+    $('transferLocation').textContent = Freezer.address(data.box.location);
     t.detailLoading = false;
     renderTransferGrid();
   } catch (err) {
@@ -1941,6 +1993,7 @@ function closeSearchPanel(options = {}) {
   if (options.clear) {
     els.searchInput.value = '';
     state.search.results = [];
+    state.search.matchedBoxes = [];
     state.search.total = 0;
     state.search.shownQuery = '';
     state.search.shownKey = '';
@@ -1961,10 +2014,12 @@ function searchKey(query, scope = state.search.scope, boxId = (scope === 'curren
 }
 
 function markSearchPending() {
+  state.search.seq += 1;
   const query = els.searchInput.value.trim();
   if (searchKey(query) === state.search.shownKey) return;
   state.search.loading = true;
   state.search.results = [];
+  state.search.matchedBoxes = [];
   state.search.total = 0;
   state.search.error = '';
   renderSearch();
@@ -1979,6 +2034,7 @@ async function runSearch() {
   state.search.error = '';
   if (key !== state.search.shownKey) {
     state.search.results = [];
+    state.search.matchedBoxes = [];
     state.search.total = 0;
   }
   renderSearch();
@@ -1992,6 +2048,7 @@ async function runSearch() {
     if (seq !== state.search.seq) return;
     state.search.loading = false;
     state.search.results = Array.isArray(data.results) ? data.results : [];
+    state.search.matchedBoxes = data.matchedBoxes || [];
     state.search.total = typeof data.total === 'number' ? data.total : state.search.results.length;
     state.search.shownQuery = query;
     state.search.shownKey = key;
@@ -2002,6 +2059,7 @@ async function runSearch() {
     if (seq !== state.search.seq) return;
     state.search.loading = false;
     state.search.results = [];
+    state.search.matchedBoxes = [];
     state.search.total = 0;
     state.search.shownQuery = query;
     state.search.error = friendlyError(err);
@@ -2042,6 +2100,9 @@ function renderSearch() {
     } else {
       els.searchSummary.textContent = '最近登记的菌株';
     }
+  } else if (s.matchedBoxes.length) {
+    const more = s.total > s.results.length ? `，显示前 ${s.results.length} 株` : '';
+    els.searchSummary.textContent = `${s.matchedBoxes.length} 个匹配盒 · ${s.total} 株菌株${more}`;
   } else if (s.total > 0) {
     const more = s.total > s.results.length ? `，显示前 ${s.results.length} 条` : '';
     els.searchSummary.innerHTML = `找到 <strong>${s.total}</strong> 株菌株${more}`;
@@ -2069,12 +2130,12 @@ function renderSearch() {
     return;
   }
 
-  if (s.results.length === 0) {
+  if (s.results.length === 0 && !s.matchedBoxes.length) {
     const scopedBox = state.search.scope === 'current' && state.box;
     if (liveQuery || term) {
       const text = scopedBox
         ? `当前只搜索「${escapeHtml(state.box.name)}」。可以换个关键词，或切到“全部保种盒”再找找。`
-        : '试试菌株编号的一部分、物种名、备注，或直接输入 1–81 的格子编号。';
+        : '试试菌株编号、盒名、盒位码（如 U1-B03-2）或“上层 B列”。';
       els.searchResults.innerHTML = searchEmptyHtml({
         icon: 'search',
         title: `没有找到「${liveQuery || term}」`,
@@ -2098,8 +2159,11 @@ function renderSearch() {
 
   const groups = new Map();
   for (const r of s.results) {
-    if (!groups.has(r.boxId)) groups.set(r.boxId, { name: r.boxName, items: [] });
+    if (!groups.has(r.boxId)) groups.set(r.boxId, { name: r.boxName, location: r.location, items: [] });
     groups.get(r.boxId).items.push(r);
+  }
+  for (const box of s.matchedBoxes) {
+    if (!groups.has(box.id)) groups.set(box.id, { ...box, items: [] });
   }
 
   let html = '';
@@ -2107,9 +2171,13 @@ function renderSearch() {
     html += `
       <div class="result-group">
         <div class="result-group-head">
-          <span class="result-group-name"><i></i><span>${escapeHtml(group.name)}</span></span>
-          <span class="result-group-count">${group.items.length} 株</span>
-        </div>`;
+          <button type="button" class="result-group-name fz-result" data-open-box="${escapeHtml(groupId)}"><i></i><span>${highlightText(group.name, term)}</span> ›</button>
+          <span class="result-group-count">${group.items.length ? group.items.length + ' 株' : group.occupied ? '打开查看' : '空盒'}</span>
+        </div>
+        <button type="button" class="fz-result-path" data-show-position="${escapeHtml(groupId)}">
+          ${group.location ? Freezer.address(group.location) : '未定位 · 选择冰箱位置'}
+          <b>${group.location ? '查看地图' : '去定位'}</b>
+        </button>`;
     for (const r of group.items) {
       const metaParts = [];
       if (r.species) metaParts.push(`<span class="m-species">${highlightText(r.species, term)}</span>`);
@@ -2198,7 +2266,7 @@ async function handleImportFile() {
 
   openConfirm({
     title: '导入备份并替换现有数据？',
-    desc: `备份文件包含 ${counts.boxes} 个保种盒、${counts.strains} 株菌株。导入后会替换当前的 ${state.stats.boxes} 个保种盒、${state.stats.strains} 株菌株，且无法撤销。`,
+    desc: `备份文件包含 ${counts.boxes} 个保种盒、${counts.strains} 株菌株。${parsed.layout ? '冰箱布局和盒位也会从备份恢复。' : '保留现有冰箱布局，缺少位置的盒会标为未定位。'}导入后会替换当前的 ${state.stats.boxes} 个保种盒、${state.stats.strains} 株菌株，且无法撤销。`,
     okLabel: '替换并导入',
     busyLabel: '正在导入…',
     onConfirm: async () => {
@@ -2227,6 +2295,7 @@ async function handleImportFile() {
    -------------------------------------------------------------------------- */
 
 function bindEvents() {
+  Freezer.bind();
   // Sidebar / mobile navigation
   els.menuBtn.addEventListener('click', () => {
     if (isSidebarOpen()) closeSidebar();
@@ -2425,13 +2494,13 @@ function bindEvents() {
   });
   els.searchInput.addEventListener('keydown', (event) => {
     if (event.key === 'Enter') {
-      const first = els.searchResults.querySelector('.result-row');
+      const first = els.searchResults.querySelector('.result-row') || els.searchResults.querySelector('[data-open-box]');
       if (first) {
         event.preventDefault();
         first.click();
       }
     } else if (event.key === 'ArrowDown') {
-      const first = els.searchResults.querySelector('.result-row');
+      const first = els.searchResults.querySelector('.result-row,[data-open-box]');
       if (first) {
         event.preventDefault();
         first.focus();
@@ -2447,6 +2516,7 @@ function bindEvents() {
     event.stopPropagation();
     els.searchInput.value = '';
     state.search.results = [];
+    state.search.matchedBoxes = [];
     state.search.total = 0;
     state.search.shownQuery = '';
     state.search.shownKey = '';
@@ -2467,6 +2537,13 @@ function bindEvents() {
     });
   });
   els.searchResults.addEventListener('click', (event) => {
+    const box = event.target.closest('[data-open-box],[data-show-position]');
+    if (box) {
+      closeSearchPanel({ clear: true, blur: true });
+      if (box.dataset.openBox) selectBox(box.dataset.openBox);
+      else Freezer.navigate(box.dataset.showPosition);
+      return;
+    }
     if (event.target.closest('[data-search-retry]')) {
       runSearch();
       return;
@@ -2477,7 +2554,7 @@ function bindEvents() {
   });
   els.searchResults.addEventListener('keydown', (event) => {
     if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
-    const rows = Array.from(els.searchResults.querySelectorAll('.result-row'));
+    const rows = Array.from(els.searchResults.querySelectorAll('.result-row,[data-open-box],[data-show-position]'));
     if (!rows.length) return;
     const current = rows.indexOf(document.activeElement);
     let next;
@@ -2497,6 +2574,7 @@ function bindEvents() {
   });
 
   document.addEventListener('keydown', (event) => {
+    if (document.querySelector('.fz-dialog[open]')) return;
     if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'k') {
       const modalOpen = els.confirmModal.classList.contains('open')
         || els.boxModal.classList.contains('open')
